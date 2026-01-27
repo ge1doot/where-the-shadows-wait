@@ -1,0 +1,2 @@
+# Ignore the single-file bundle for language stats
+bundle.html linguist-generated=true
