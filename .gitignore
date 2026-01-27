@@ -1,0 +1,21 @@
+# Local tools
+*.ps1
+
+# Builder artifacts
+_GRAPH.*
+_MANIFEST.json
+
+# Editors / IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs / temp
+*.log
+*.txt
+
+# Local notes / dumps
+_DUMP*

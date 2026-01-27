@@ -1,0 +1,7368 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+	<title>Where the Shadows Wait</title>
+	<meta name="Description" content="A place built by rules, revealed by shadows." />
+	<meta name="Author" content="Gerard Ferrandez - @ge1doot" />
+	<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
+	<meta property="og:title" content="Where the Shadows Wait">
+	<meta property="og:description" content="A place built by rules, revealed by shadows.">
+	<meta property="og:image" content="https://ge1doot.github.io/where-the-shadows-wait/preview.jpg">
+	<meta property="og:type" content="website">
+
+
+	<style>
+		html,
+		body {
+			overflow: hidden;
+			touch-action: none;
+			user-select: none;
+			position: absolute;
+			margin: 0;
+			padding: 0;
+			width: 100%;
+			height: 100%;
+			background: #000;
+		}
+
+		canvas {
+			position: absolute;
+			width: 100%;
+			height: 100%;
+			user-select: none;
+			-webkit-user-select: none;
+			touch-action: none;
+			background: #000;
+			cursor: auto;
+		}
+	</style>
+</head>
+<body>
+
+<canvas id="canvas"></canvas>
+
+<!-- Clear-text modules (editable!) -->
+<script type="text/plain" data-module="__/index.js">
+/*
+Inspired by Evan Wallace’s pioneering GPU lightmap accumulation demo (2013):
+https://github.com/evanw/lightgl.js/blob/master/tests/gpulightmap.html
+
+This project re-architects and extends the idea with:
+- bucketed AO atlases (LOD by face area)
+- conservative AABB culling + coplanar/inside face culls
+- CFDG-driven geometry generation
+- modern WebGL2 pipeline (ESM, no build step)
+*/
+
+import * as SH from "__/shaders.js";
+import * as setup from "__/setup.js";
+import { CFDG } from "__/lib/CFDG.js";
+import { cfdgRules } from "__/rules.js";
+import { computeGeo } from "__/geo/geometry.js";
+import { startRender } from "__/render.js";
+
+/**
+ * CPU-side scene build:
+ * - run CFDG grammar
+ * - generate mat4 state (aka boxes)
+ * - build GPU-ready geometry
+ */
+
+setTimeout(() => {
+
+	const cfdg = CFDG.start(cfdgRules);
+	const built = computeGeo(cfdg);
+	startRender({ setup, cfdg, built, SH });
+
+}, 1);
+
+
+//# sourceURL=__/index.js
+</script>
+<script type="text/plain" data-module="__/geo/containedCullBoxes.js">
+export function makeStreamingContainedCull({ grid, aabbCache, obbCache } = {}) {
+	let curId = 0;
+	let x0 = 0, y0 = 0, z0 = 0, x1 = 0, y1 = 0, z1 = 0;
+	let keep = true;
+
+	function candidate(j) {
+		if (j === curId) return;
+
+		const aj = aabbCache[j];
+		const jx0 = aj[0], jy0 = aj[1], jz0 = aj[2];
+		const jx1 = aj[3], jy1 = aj[4], jz1 = aj[5];
+
+		// i AABB inside j AABB?
+		if (x0 < jx0 || x1 > jx1 || y0 < jy0 || y1 > jy1 || z0 < jz0 || z1 > jz1) return;
+
+		if (obbContainsOBB(obbCache[curId], obbCache[j])) {
+			keep = false;
+			return false; // early break
+		}
+	}
+
+	function tryAdd(id) {
+		curId = id;
+
+		const ai = aabbCache[id];
+		x0 = ai[0]; y0 = ai[1]; z0 = ai[2];
+		x1 = ai[3]; y1 = ai[4]; z1 = ai[5];
+
+		keep = true;
+		grid.forEachCandidateAABBUnique(x0, y0, z0, x1, y1, z1, candidate);
+
+		if (!keep) return false;
+		grid.insertAABB(id, x0, y0, z0, x1, y1, z1);
+		return true;
+	}
+
+	return { tryAdd };
+}
+
+export function postCullContainedGlobal({
+	grid,
+	aabbCache,
+	obbCache,
+	volCache,
+	state,
+	boxCount,
+	STATE_VISIBLE,
+	STATE_ID,
+} = {}) {
+
+	// 1) rebuild grid from visible items (streaming grid peut aussi servir, mais rebuild = safe)
+	grid.clear();
+
+	for (let i = 0; i < boxCount; i++) {
+		const m = state[i];
+		if (m[STATE_VISIBLE] === 0) continue;
+
+		const id = m[STATE_ID] | 0;
+		const aabb = aabbCache[id];
+
+		const x0 = aabb[0], y0 = aabb[1], z0 = aabb[2];
+		const x1 = aabb[3], y1 = aabb[4], z1 = aabb[5];
+
+		grid.insertAABB(i, x0, y0, z0, x1, y1, z1); // NOTE: store state-index i in grid
+	}
+
+	let killed = 0;
+
+	// 2) query per visible i, unique candidates
+	for (let i = 0; i < boxCount; i++) {
+		const mi = state[i];
+		if (mi[STATE_VISIBLE] === 0) continue;
+
+		const idI = mi[STATE_ID] | 0;
+		const aabb = aabbCache[idI];
+
+		const x0 = aabb[0], y0 = aabb[1], z0 = aabb[2];
+		const x1 = aabb[3], y1 = aabb[4], z1 = aabb[5];
+
+		const vI = volCache[idI];
+
+		grid.forEachCandidateAABBUnique(x0, y0, z0, x1, y1, z1, (j) => {
+			if (j <= i) return; // pair handled once, also skip self
+
+			const mj = state[j];
+			const idJ = mj[STATE_ID] | 0;
+
+			const aabb = aabbCache[idJ];
+
+			const jx0 = aabb[0], jy0 = aabb[1], jz0 = aabb[2];
+			const jx1 = aabb[3], jy1 = aabb[4], jz1 = aabb[5];
+
+			// --- i in j ? ---
+			if (x0 >= jx0 && x1 <= jx1 &&
+				y0 >= jy0 && y1 <= jy1 &&
+				z0 >= jz0 && z1 <= jz1) {
+
+				// volume filter:
+				if (volCache[idJ] < vI) return;
+
+				if (obbContainsOBB(obbCache[idI], obbCache[idJ])) {
+					mi[STATE_VISIBLE] = 0;
+					killed++;
+					return false; // i is dead, stop scanning candidates
+				}
+			}
+
+			// --- j in i ? ---
+			if (jx0 >= x0 && jx1 <= x1 &&
+				jy0 >= y0 && jy1 <= y1 &&
+				jz0 >= z0 && jz1 <= z1) {
+
+				// volume filter:
+				if (vI < volCache[idJ]) return;
+
+				if (obbContainsOBB(obbCache[idJ], obbCache[idI])) {
+					mj[STATE_VISIBLE] = 0;
+					killed++;
+				}
+			}
+		});
+	}
+
+	return { killed };
+}
+
+function obbContainsOBB(iobb, jobb, eps = 1e-6) {
+	// --- Container j ---
+	const cx = jobb[0], cy = jobb[1], cz = jobb[2];
+	const j0x = jobb[3], j0y = jobb[4], j0z = jobb[5];
+	const j1x = jobb[6], j1y = jobb[7], j1z = jobb[8];
+	const j2x = jobb[9], j2y = jobb[10], j2z = jobb[11];
+	const hxj = jobb[12], hyj = jobb[13], hzj = jobb[14];
+
+	// --- Contenu i ---
+	const cix = iobb[0], ciy = iobb[1], ciz = iobb[2];
+	const i0x = iobb[3], i0y = iobb[4], i0z = iobb[5];
+	const i1x = iobb[6], i1y = iobb[7], i1z = iobb[8];
+	const i2x = iobb[9], i2y = iobb[10], i2z = iobb[11];
+	const hxi = iobb[12], hyi = iobb[13], hzi = iobb[14];
+
+	// --- Vector Ci - Cj ---
+	const dx = cix - cx, dy = ciy - cy, dz = ciz - cz;
+
+	// --- Proj centre i dans repère j ---
+	const p0 = dx * j0x + dy * j0y + dz * j0z;
+	const p1 = dx * j1x + dy * j1y + dz * j1z;
+	const p2 = dx * j2x + dy * j2y + dz * j2z;
+
+	// --- Pré-calcul des dot(ax_i, ax_j) ---
+	const d00 = i0x * j0x + i0y * j0y + i0z * j0z;
+	const d01 = i1x * j0x + i1y * j0y + i1z * j0z;
+	const d02 = i2x * j0x + i2y * j0y + i2z * j0z;
+
+	const d10 = i0x * j1x + i0y * j1y + i0z * j1z;
+	const d11 = i1x * j1x + i1y * j1y + i1z * j1z;
+	const d12 = i2x * j1x + i2y * j1y + i2z * j1z;
+
+	const d20 = i0x * j2x + i0y * j2y + i0z * j2z;
+	const d21 = i1x * j2x + i1y * j2y + i1z * j2z;
+	const d22 = i2x * j2x + i2y * j2y + i2z * j2z;
+
+	// --- Pour chaque axe j, calculer l'extension projetée de i ---
+	const ext0 = Math.abs(hxi * d00) + Math.abs(hyi * d01) + Math.abs(hzi * d02);
+	const ext1 = Math.abs(hxi * d10) + Math.abs(hyi * d11) + Math.abs(hzi * d12);
+	const ext2 = Math.abs(hxi * d20) + Math.abs(hyi * d21) + Math.abs(hzi * d22);
+
+	// --- Test de contenance ---
+	if (p0 + ext0 > hxj + eps || p0 - ext0 < -hxj - eps) return false;
+	if (p1 + ext1 > hyj + eps || p1 - ext1 < -hyj - eps) return false;
+	if (p2 + ext2 > hzj + eps || p2 - ext2 < -hzj - eps) return false;
+
+	return true;
+}
+
+// ------------------------------------------------------------
+// AABB/OBB extraction from transform state
+// - Writes AABB (6 floats) and OBB (15 floats) into out arrays.
+// - Returns OBB volume (Hx*Hy*Hz) for cheap containment filtering.
+// ------------------------------------------------------------
+export function computeAABB_OBB(aabb, obb, m) {
+
+	// OBB center (world)
+	const cx = m[12], cy = m[13], cz = m[14];
+
+	// Basis vectors (world), scaled by box size
+	const x0 = m[0], y0 = m[1], z0 = m[2];
+	const x1 = m[4], y1 = m[5], z1 = m[6];
+	const x2 = m[8], y2 = m[9], z2 = m[10];
+
+	// Axis lengths (box size along each local axis)
+	const sx = Math.hypot(x0, y0, z0) || 1.0;
+	const sy = Math.hypot(x1, y1, z1) || 1.0;
+	const sz = Math.hypot(x2, y2, z2) || 1.0;
+
+	const invSx = 1.0 / sx;
+	const invSy = 1.0 / sy;
+	const invSz = 1.0 / sz;
+
+	// Orthonormal axes
+	const ax0x = x0 * invSx, ax0y = y0 * invSx, ax0z = z0 * invSx;
+	const ax1x = x1 * invSy, ax1y = y1 * invSy, ax1z = z1 * invSy;
+	const ax2x = x2 * invSz, ax2y = y2 * invSz, ax2z = z2 * invSz;
+
+	const Hx = sx * 0.5, Hy = sy * 0.5, Hz = sz * 0.5;
+	const vol = Hx * Hy * Hz;
+
+	// OBB layout: [C, axis0, axis1, axis2, halfExtents]
+	obb[0] = cx; obb[1] = cy; obb[2] = cz;
+	obb[3] = ax0x; obb[4] = ax0y; obb[5] = ax0z;
+	obb[6] = ax1x; obb[7] = ax1y; obb[8] = ax1z;
+	obb[9] = ax2x; obb[10] = ax2y; obb[11] = ax2z;
+	obb[12] = Hx; obb[13] = Hy; obb[14] = Hz;
+
+	// AABB extents from oriented basis (sum of absolute column contributions)
+	const ex = 0.5 * (Math.abs(x0) + Math.abs(x1) + Math.abs(x2));
+	const ey = 0.5 * (Math.abs(y0) + Math.abs(y1) + Math.abs(y2));
+	const ez = 0.5 * (Math.abs(z0) + Math.abs(z1) + Math.abs(z2));
+
+	aabb[0] = cx - ex;
+	aabb[1] = cy - ey;
+	aabb[2] = cz - ez;
+	aabb[3] = cx + ex;
+	aabb[4] = cy + ey;
+	aabb[5] = cz + ez;
+
+	return vol;
+}
+
+
+/* 
+   3D grid with head/next linked lists, injective keys for bounded worlds.
+   - cellMap: Map<uint32, int head> where head is node index (0 = empty).
+   - Nodes: item[node] = boxId (or state index), next[node] = next node, node indices start at 1.
+   - Dedup: seen[item] stamp array, per-query tag.
+*/
+export function makeGrid3DHeadNext({
+	cellSize,
+	maxItems,
+	maxNodes,
+	throwOnOOR = false,   // out-of-range grid coords
+	throwOnOverflow = false,
+} = {}) {
+
+	const cellMap = new Map();
+
+	const next = new Int32Array(maxNodes + 1);
+	const item = new Int32Array(maxNodes + 1);
+	let nodeTop = 0;
+
+	const seen = new Uint32Array(maxItems);
+	let tag = 1;
+
+	// 10 bits signed per axis in [-512..511]
+	const BIAS = 512;
+	const MASK = 1023;
+
+	function key3(gx, gy, gz) {
+		if (((gx + BIAS) & ~MASK) || ((gy + BIAS) & ~MASK) || ((gz + BIAS) & ~MASK)) {
+			if (throwOnOOR) throw new Error(`Grid key OOR: (${gx},${gy},${gz})`);
+			return 0;
+		}
+		return ((gx + BIAS) & MASK) |
+			(((gy + BIAS) & MASK) << 10) |
+			(((gz + BIAS) & MASK) << 20);
+	}
+
+	function clear() {
+		cellMap.clear();
+		nodeTop = 0;
+	}
+
+	function beginQuery() {
+		tag++;
+		if (tag === 0xffffffff) { seen.fill(0); tag = 1; }
+	}
+
+	const tiny = 1e-12;
+
+	function insertAABB(itemId, x0, y0, z0, x1, y1, z1) {
+		if (!(x0 <= x1 && y0 <= y1 && z0 <= z1) ||
+			!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(z0) ||
+			!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(z1)) {
+			throw new Error(`Bad AABB: [${x0},${y0},${z0}] -> [${x1},${y1},${z1}]`);
+		}
+
+		const gx0 = Math.floor(x0 / cellSize);
+		const gy0 = Math.floor(y0 / cellSize);
+		const gz0 = Math.floor(z0 / cellSize);
+		const gx1 = Math.floor((x1 - tiny) / cellSize);
+		const gy1 = Math.floor((y1 - tiny) / cellSize);
+		const gz1 = Math.floor((z1 - tiny) / cellSize);
+
+		for (let gx = gx0; gx <= gx1; gx++)
+			for (let gy = gy0; gy <= gy1; gy++)
+				for (let gz = gz0; gz <= gz1; gz++) {
+
+					const k = key3(gx, gy, gz);
+					if (!k) continue;
+
+					const head = cellMap.get(k) | 0;
+
+					const n = ++nodeTop;
+					if (n > maxNodes) {
+						if (throwOnOverflow) throw new Error(`Grid overflow: nodeTop=${n} > maxNodes=${maxNodes}`);
+						return;
+					}
+
+					item[n] = itemId;
+					next[n] = head;
+					cellMap.set(k, n);
+				}
+	}
+
+	function forEachCandidateAABB(x0, y0, z0, x1, y1, z1, cb) {
+		const gx0 = Math.floor(x0 / cellSize);
+		const gy0 = Math.floor(y0 / cellSize);
+		const gz0 = Math.floor(z0 / cellSize);
+		const gx1 = Math.floor((x1 - tiny) / cellSize);
+		const gy1 = Math.floor((y1 - tiny) / cellSize);
+		const gz1 = Math.floor((z1 - tiny) / cellSize);
+
+		for (let gx = gx0; gx <= gx1; gx++)
+			for (let gy = gy0; gy <= gy1; gy++)
+				for (let gz = gz0; gz <= gz1; gz++) {
+
+					const k = key3(gx, gy, gz);
+					if (!k) continue;
+
+					let n = cellMap.get(k) | 0;
+					while (n) {
+						const id = item[n] | 0;
+						if (seen[id] !== tag) {
+							seen[id] = tag;
+							if (cb(id) === false) return;
+						}
+						n = next[n] | 0;
+					}
+				}
+	}
+
+	function forEachCandidateAABBUnique(x0, y0, z0, x1, y1, z1, cb) {
+		beginQuery();
+		return forEachCandidateAABB(x0, y0, z0, x1, y1, z1, cb);
+	}
+
+	function stats() {
+		const s = cellMap.size;
+		return {
+			cellMapSize: s,
+			nodeTop,
+			avgNodesPerCell: s ? (nodeTop / s) : 0,
+		};
+	}
+
+	return {
+		clear,
+		beginQuery,
+		insertAABB,
+		forEachCandidateAABB,
+		forEachCandidateAABBUnique,
+		stats
+	};
+}
+//# sourceURL=__/geo/containedCullBoxes.js
+</script>
+<script type="text/plain" data-module="__/geo/cullCoplanarFaces.js">
+/* cullCoplanarFaces.js
+   Conservative coplanar face culling for (nearly) axis-aligned cubes.
+
+   Key perf fix:
+   - Replace per-cell JS arrays (number[]) with head/next typed linked lists.
+*/
+
+const POPCOUNT6 = (() => {
+	const t = new Uint8Array(64);
+	for (let m = 0; m < 64; m++) {
+		let x = m, c = 0;
+		while (x) { x &= (x - 1); c++; }
+		t[m] = c;
+	}
+	return t;
+})();
+
+export function cullCoplanarFaces({
+	boxes,
+	keepCount,
+	aabb,
+	cellSize,
+	PRIM,
+	STATE_PRIM,
+	// optional knobs
+	epsOrtho = 1e-3,
+
+	// plane bucketing (q = round(plane/epsPlaneAbs))
+	// bigger => more faces considered coplanar (more kills, more risk)
+	epsPlaneAbs = 1e-2,          // 0 => auto from cellSize
+
+	// rect containment tolerance in tangent space
+	// bigger => more "contains" => more kills, more risk
+	epsOverlapAbs = 1e-2,        // 0 => auto derived from epsPlaneAbs
+} = {}) {
+
+	let pushCandidates = 0;   // faces for which we found at least one same-sense overlap above threshold
+	let pushApplied = 0;      // number of (bi,axis,side) slots that ended up with d>0
+	let pushHits = 0;         // number of times we updated a slot with a bigger wantPush
+	let pushTests = 0;        // number of candidate refs tested in same-sense stage
+
+	let pushMin = 1e30;
+	let pushMaxSeen = 0;
+	let pushSum = 0;
+
+
+	// Face order matches F: [+Z, -Z, +X, -X, +Y, -Y]
+	const FACE_AXIS = [2, 2, 0, 0, 1, 1];
+	const FACE_SIDE = [1, 0, 1, 0, 1, 0];
+
+	const killMaskKeep = new Uint8Array(keepCount);
+	const eligibleKeep = new Uint8Array(keepCount);
+	// per cube, per world-face (axis*2+side): push distance in world units
+	const pushW = new Float32Array(keepCount * 6);
+
+
+	// eligible cubes: only axis-aligned-ish cubes participate
+	for (let bi = 0; bi < keepCount; bi++) {
+		const m = boxes[bi];
+		eligibleKeep[bi] = (m[STATE_PRIM] === PRIM.CUBE && isAabbCompatibleMat4(m, epsOrtho)) ? 1 : 0;
+	}
+
+	// ---- eps defaults ----
+	let epsPlane = epsPlaneAbs;
+	if (!(epsPlane > 0)) {
+		epsPlane = cellSize * 1e-2;
+		if (epsPlane < 1e-4) epsPlane = 1e-4;
+		if (epsPlane > 1e-3) epsPlane = 1e-3;
+	}
+
+	let epsOverlap = epsOverlapAbs;
+	if (!(epsOverlap > 0)) {
+		epsOverlap = epsPlane * 2.0;
+	}
+
+	// Tangent grid
+	const invCell = 1.0 / cellSize;
+
+	// faceRef space: (bi<<3)|fi, fi in [0..5]
+	const maxRefs = keepCount << 3;
+
+	// cached rect + area per faceRef
+	const rU0 = new Float32Array(maxRefs);
+	const rU1 = new Float32Array(maxRefs);
+	const rV0 = new Float32Array(maxRefs);
+	const rV1 = new Float32Array(maxRefs);
+	const rA = new Float32Array(maxRefs);
+
+	// Stamp dedup per query
+	const stamp = new Uint32Array(maxRefs);
+	let curStamp = 1;
+
+	// 6 planes buckets: (axis<<1)|side in [0..5]
+	const planeMaps = [
+		new Map(), new Map(), new Map(),
+		new Map(), new Map(), new Map(),
+	];
+	function planeId(axis, side) { return (axis << 1) | side; }
+
+	function makeCellKey(iu, iv) {
+		return (((iu & 0xffff) << 16) | (iv & 0xffff)) >>> 0;
+	}
+
+	function rectContains(a0, a1, b0, b1) {
+		return (b0 >= a0 - epsOverlap) && (b1 <= a1 + epsOverlap);
+	}
+
+	// compute face rect in tangent coords
+	function computeFaceRect(axis, side, minX, minY, minZ, maxX, maxY, maxZ) {
+		if (axis === 0) {
+			const plane = side ? maxX : minX;
+			return [plane, minY, maxY, minZ, maxZ]; // u=Y, v=Z
+		} else if (axis === 1) {
+			const plane = side ? maxY : minY;
+			return [plane, minX, maxX, minZ, maxZ]; // u=X, v=Z
+		} else {
+			const plane = side ? maxZ : minZ;
+			return [plane, minX, maxX, minY, maxY]; // u=X, v=Y
+		}
+	}
+
+	// ----------------------------
+	// 1) Count nodes budget (cheap) + allocate linked list storage
+	// ----------------------------
+	let eligibleFaces = 0;
+	let nodeBudget = 0;
+
+	for (let bi = 0; bi < keepCount; bi++) {
+		if (!eligibleKeep[bi]) continue;
+
+		const a = aabb[bi];
+		const m = boxes[bi];
+
+		const minX = a[0], minY = a[1], minZ = a[2];
+		const maxX = a[3], maxY = a[4], maxZ = a[5];
+
+		for (let fi = 0; fi < 6; fi++) {
+			const localAxis = FACE_AXIS[fi];
+			const localSide = FACE_SIDE[fi];
+
+			const pack = mapFaceLocalToWorldOutPacked(m, localAxis, localSide);
+			const axis = pack & 3;
+			const side = (pack >> 2) & 1;
+
+			const t = computeFaceRect(axis, side, minX, minY, minZ, maxX, maxY, maxZ);
+			const u0 = t[1], u1 = t[2], v0 = t[3], v1 = t[4];
+
+			const iu0 = Math.floor(u0 * invCell);
+			const iu1 = Math.floor((u1 - 1e-12) * invCell);
+			const iv0 = Math.floor(v0 * invCell);
+			const iv1 = Math.floor((v1 - 1e-12) * invCell);
+
+			nodeBudget += (iu1 - iu0 + 1) * (iv1 - iv0 + 1);
+			eligibleFaces++;
+		}
+	}
+
+	// budget: exact + margin (rare numeric edges)
+	const maxNodes = ((nodeBudget * 1.20) + 256) | 0;
+
+	const next = new Int32Array(maxNodes + 1);
+	const item = new Int32Array(maxNodes + 1);
+	let nodeTop = 0;
+
+	function insertRef(cm, ck, ref) {
+		const head = cm.get(ck) | 0;
+		const n = ++nodeTop;
+		if (n > maxNodes) {
+			throw new Error(`coplanarFaces grid overflow: nodeTop=${n} > maxNodes=${maxNodes} (eligibleFaces=${eligibleFaces})`);
+		}
+		item[n] = ref;
+		next[n] = head;
+		cm.set(ck, n);
+	}
+
+	// ----------------------------
+	// 2) Index eligible faces (build linked lists)
+	// ----------------------------
+	for (let bi = 0; bi < keepCount; bi++) {
+		if (!eligibleKeep[bi]) continue;
+
+		const a = aabb[bi];
+		const m = boxes[bi];
+
+		const minX = a[0], minY = a[1], minZ = a[2];
+		const maxX = a[3], maxY = a[4], maxZ = a[5];
+
+		for (let fi = 0; fi < 6; fi++) {
+			const localAxis = FACE_AXIS[fi];
+			const localSide = FACE_SIDE[fi];
+
+			const pack = mapFaceLocalToWorldOutPacked(m, localAxis, localSide);
+			const axis = pack & 3;
+			const side = (pack >> 2) & 1;
+
+			const t = computeFaceRect(axis, side, minX, minY, minZ, maxX, maxY, maxZ);
+			const plane = t[0];
+			const u0 = t[1], u1 = t[2], v0 = t[3], v1 = t[4];
+
+			const q = Math.round(plane / epsPlane);
+
+			const iu0 = Math.floor(u0 * invCell);
+			const iu1 = Math.floor(u1 * invCell);
+			const iv0 = Math.floor(v0 * invCell);
+			const iv1 = Math.floor(v1 * invCell);
+
+			const ref = (bi << 3) | fi;
+
+			rU0[ref] = u0; rU1[ref] = u1;
+			rV0[ref] = v0; rV1[ref] = v1;
+			rA[ref] = (u1 - u0) * (v1 - v0);
+
+			const pm = planeMaps[planeId(axis, side)];
+			let cm = pm.get(q);
+			if (!cm) pm.set(q, (cm = new Map()));
+
+			for (let iv = iv0; iv <= iv1; iv++) {
+				for (let iu = iu0; iu <= iu1; iu++) {
+					const ck = makeCellKey(iu, iv);
+					insertRef(cm, ck, ref);
+				}
+			}
+		}
+	}
+
+	// ----------------------------
+	// 3) Resolve coplanar opposite faces
+	// ----------------------------
+	let killedFaces = 0;
+
+	for (let bi = 0; bi < keepCount; bi++) {
+		if (!eligibleKeep[bi]) continue;
+
+		const a = aabb[bi];
+		const m = boxes[bi];
+
+		const minX = a[0], minY = a[1], minZ = a[2];
+		const maxX = a[3], maxY = a[4], maxZ = a[5];
+
+		for (let fi = 0; fi < 6; fi++) {
+			const bit = 1 << fi;
+			if (killMaskKeep[bi] & bit) continue;
+
+			const localAxis = FACE_AXIS[fi];
+			const localSide = FACE_SIDE[fi];
+
+			const pack = mapFaceLocalToWorldOutPacked(m, localAxis, localSide);
+			const axis = pack & 3;
+			const side = (pack >> 2) & 1;
+			const oppSide = side ^ 1;
+
+			const t = computeFaceRect(axis, side, minX, minY, minZ, maxX, maxY, maxZ);
+			const plane = t[0];
+			const u0 = t[1], u1 = t[2], v0 = t[3], v1 = t[4];
+			const area = (u1 - u0) * (v1 - v0);
+
+			const q = Math.round(plane / epsPlane);
+
+			const iu0 = Math.floor(u0 * invCell);
+			const iu1 = Math.floor((u1 - 1e-12) * invCell);
+			const iv0 = Math.floor(v0 * invCell);
+			const iv1 = Math.floor((v1 - 1e-12) * invCell);
+
+			curStamp++;
+			if (curStamp === 0) { stamp.fill(0); curStamp = 1; }
+
+			const pm = planeMaps[planeId(axis, oppSide)];
+			const cm = pm.get(q);
+			if (!cm) continue;
+
+			for (let iv = iv0; iv <= iv1; iv++) {
+				for (let iu = iu0; iu <= iu1; iu++) {
+					const head = cm.get(makeCellKey(iu, iv)) | 0;
+					if (!head) continue;
+
+					let n = head;
+					while (n) {
+						const ref = item[n] | 0;
+						n = next[n] | 0;
+
+						if (stamp[ref] === curStamp) continue;
+						stamp[ref] = curStamp;
+
+						const kj = ref >> 3;
+						const fj = ref & 7;
+
+						if (kj === bi) continue;
+						if (!eligibleKeep[kj]) continue;
+						if (killMaskKeep[kj] & (1 << fj)) continue;
+
+						// rect from cache
+						const ju0 = rU0[ref], ju1 = rU1[ref];
+						const jv0 = rV0[ref], jv1 = rV1[ref];
+						const jArea = rA[ref];
+
+						const aInB = rectContains(ju0, ju1, u0, u1) && rectContains(jv0, jv1, v0, v1);
+						const bInA = rectContains(u0, u1, ju0, ju1) && rectContains(v0, v1, jv0, jv1);
+						if (!aInB && !bInA) continue;
+
+						// stable tie-break
+						const dA = area - jArea;
+						const eq = (dA <= 1e-12 && dA >= -1e-12);
+
+						if (aInB && (dA < -1e-12 || (eq && bi > kj))) {
+							killMaskKeep[bi] |= (1 << fi);
+							killedFaces++;
+							break;
+						}
+						if (bInA && (dA > 1e-12 || (eq && kj > bi))) {
+							killMaskKeep[kj] |= (1 << fj);
+							killedFaces++;
+						}
+					}
+
+					if (killMaskKeep[bi] & bit) break;
+				}
+				if (killMaskKeep[bi] & bit) break;
+			}
+		}
+	}
+
+	function rectOverlapArea(u0, u1, v0, v1, ju0, ju1, jv0, jv1) {
+		const ou = Math.min(u1, ju1) - Math.max(u0, ju0);
+		if (ou <= 0) return 0;
+		const ov = Math.min(v1, jv1) - Math.max(v0, jv0);
+		if (ov <= 0) return 0;
+		return ou * ov;
+	}
+
+	// ----------------------------
+	// 3b) Resolve coplanar same-sense faces (push inward, no kill)
+	// ----------------------------
+	const pushMax = cellSize * 0.05;
+	const minOverlapR = 0.1;
+
+	for (let bi = 0; bi < keepCount; bi++) {
+		if (!eligibleKeep[bi]) continue;
+
+		const a = aabb[bi];
+		const m = boxes[bi];
+
+		const minX = a[0], minY = a[1], minZ = a[2];
+		const maxX = a[3], maxY = a[4], maxZ = a[5];
+
+		for (let fi = 0; fi < 6; fi++) {
+			const bit = 1 << fi;
+			if (killMaskKeep[bi] & bit) continue;
+
+			const localAxis = FACE_AXIS[fi];
+			const localSide = FACE_SIDE[fi];
+
+			const pack = mapFaceLocalToWorldOutPacked(m, localAxis, localSide);
+			const axis = pack & 3;
+			const side = (pack >> 2) & 1;
+
+			const t = computeFaceRect(axis, side, minX, minY, minZ, maxX, maxY, maxZ);
+			const plane = t[0];
+			const u0 = t[1], u1 = t[2], v0 = t[3], v1 = t[4];
+			const area = (u1 - u0) * (v1 - v0);
+
+			const q = Math.round(plane / epsPlane);
+
+			const iu0 = Math.floor(u0 * invCell);
+			const iu1 = Math.floor((u1 - 1e-12) * invCell);
+			const iv0 = Math.floor(v0 * invCell);
+			const iv1 = Math.floor((v1 - 1e-12) * invCell);
+
+			curStamp++;
+			if (curStamp === 0) { stamp.fill(0); curStamp = 1; }
+
+			const pm = planeMaps[planeId(axis, side)];
+			const cm = pm.get(q);
+			if (!cm) continue;
+
+			let wantPush = 0.0;
+
+			for (let iv = iv0; iv <= iv1 && wantPush === 0.0; iv++) {
+				for (let iu = iu0; iu <= iu1 && wantPush === 0.0; iu++) {
+					const head = cm.get(makeCellKey(iu, iv)) | 0;
+					if (!head) continue;
+
+					let n = head;
+					while (n) {
+						const ref = item[n] | 0;
+						n = next[n] | 0;
+
+						if (stamp[ref] === curStamp) continue;
+						stamp[ref] = curStamp;
+
+						const kj = ref >> 3;
+						const fj = ref & 7;
+
+						if (kj === bi) continue;
+						if (!eligibleKeep[kj]) continue;
+						if (killMaskKeep[kj] & (1 << fj)) continue;
+
+						const ju0 = rU0[ref], ju1 = rU1[ref];
+						const jv0 = rV0[ref], jv1 = rV1[ref];
+						const jArea = rA[ref];
+
+						const ovA = rectOverlapArea(u0, u1, v0, v1, ju0, ju1, jv0, jv1);
+						if (ovA <= 0) continue;
+
+						pushTests++;
+						const minA = Math.min(area, jArea);
+						const r = ovA / (minA + 1e-30);
+						if (r < minOverlapR) continue;
+
+						// loser = smaller (stable tie-break)
+						pushCandidates++;
+						const dA = area - jArea;
+						const eq = (dA <= 1e-12 && dA >= -1e-12);
+						if (!(dA < -1e-12 || (eq && bi > kj))) continue;
+
+						// clamp gain
+						let gain = (r - minOverlapR) / (1.0 - minOverlapR);
+						wantPush = gain * pushMax;
+						break;
+					}
+				}
+			}
+
+			if (wantPush > 0.0) {
+				const slot = (axis << 1) | side;
+				const idx = bi * 6 + slot;
+				const d = pushW[idx];
+				if (wantPush > d) {
+					pushW[idx] = wantPush;
+					pushHits++;
+					if (wantPush < pushMin) pushMin = wantPush;
+					if (wantPush > pushMaxSeen) pushMaxSeen = wantPush;
+					pushSum += wantPush;
+				}
+			}
+		}
+	}
+
+
+	// ----------------------------
+	// 3c) Apply same-sense pushes to matrices (geometry), then refresh AABB for next stages
+	// ----------------------------
+	for (let bi = 0; bi < keepCount; bi++) {
+		if (!eligibleKeep[bi]) continue;
+
+		const m = boxes[bi];
+		const base = bi * 6;
+
+		// world faces: axis 0/1/2, side 0/1
+		for (let axis = 0; axis < 3; axis++) {
+			for (let side = 0; side < 2; side++) {
+				const slot = (axis << 1) | side;
+				const d = pushW[base + slot];
+				if (d <= 0) continue;
+
+				pushApplied++;
+				const pack = mapWorldFaceToLocalPacked(m, axis, side);
+				const localAxis = pack & 3;
+				const localSide = (pack >> 2) & 1;
+
+				pushFaceInwardOnMatrix(m, localAxis, localSide, d);
+			}
+		}
+	}
+
+	// ----------------------------
+	// 4) Count survivors
+	// ----------------------------
+	let survivorQuads = 0;
+	for (let bi = 0; bi < keepCount; bi++) {
+		survivorQuads += 6 - POPCOUNT6[killMaskKeep[bi] & 63];
+	}
+
+	return {
+		killMaskKeep,
+		eligibleKeep,
+		survivorQuads,
+		stats: {
+			eligibleFaces,
+			killedFaces,
+			keepCount,
+			maxFaces: keepCount * 6,
+			nodeTop,
+			maxNodes,
+			push: {
+				pushCandidates,
+				pushApplied,
+				pushHits,
+				pushTests,
+				pushMin: (pushMin === 1e30) ? 0 : pushMin,
+				pushMax: pushMaxSeen,
+				pushAvg: (pushHits ? (pushSum / pushHits) : 0),
+			}
+		}
+	};
+}
+
+// ------------------------------------------------------------
+// Helpers
+// ------------------------------------------------------------
+
+function isAabbCompatibleMat4(m, epsOrtho) {
+	const epsLen = 1e-12;
+	let used = 0;
+
+	for (let col = 0; col < 3; col++) {
+		const o = col * 4;
+		const x = m[o + 0], y = m[o + 1], z = m[o + 2];
+		const ax = Math.abs(x), ay = Math.abs(y), az = Math.abs(z);
+
+		let idx = 0, aMax = ax;
+		if (ay > aMax) { aMax = ay; idx = 1; }
+		if (az > aMax) { aMax = az; idx = 2; }
+
+		if (aMax <= epsLen) return false;
+
+		if (idx === 0) { if (ay > epsOrtho * aMax || az > epsOrtho * aMax) return false; }
+		else if (idx === 1) { if (ax > epsOrtho * aMax || az > epsOrtho * aMax) return false; }
+		else { if (ax > epsOrtho * aMax || ay > epsOrtho * aMax) return false; }
+
+		const bit = 1 << idx;
+		if (used & bit) return false;
+		used |= bit;
+	}
+	return used === 0b111;
+}
+
+// returns pack = axis | (side<<2)
+function mapFaceLocalToWorldOutPacked(m, localAxis, localSide) {
+	const o = localAxis * 4;
+	const x = m[o + 0], y = m[o + 1], z = m[o + 2];
+	const ax = Math.abs(x), ay = Math.abs(y), az = Math.abs(z);
+
+	let idx = 0, aMax = ax, s = x;
+	if (ay > aMax) { aMax = ay; idx = 1; s = y; }
+	if (az > aMax) { idx = 2; s = z; }
+
+	const sign = (s >= 0) ? 1 : -1;
+	const dir = sign * (localSide ? 1 : -1);
+	const side = (dir > 0) ? 1 : 0;
+
+	return (idx | (side << 2)) | 0;
+}
+
+// returns pack = localAxis | (localSide<<2)
+function mapWorldFaceToLocalPacked(m, axisW, sideW) {
+	// axisW: 0,1,2 ; sideW: 0(-) / 1(+)
+	let bestLA = 0;
+	let bestDot = -1;
+	let bestSign = 1;
+
+	for (let la = 0; la < 3; la++) {
+		const o = la * 4;
+		const x = m[o + 0], y = m[o + 1], z = m[o + 2];
+
+		let dot, s;
+		if (axisW === 0) { dot = Math.abs(x); s = (x >= 0) ? 1 : -1; }
+		else if (axisW === 1) { dot = Math.abs(y); s = (y >= 0) ? 1 : -1; }
+		else { dot = Math.abs(z); s = (z >= 0) ? 1 : -1; }
+
+		if (dot > bestDot) { bestDot = dot; bestLA = la; bestSign = s; }
+	}
+
+	// localSide meaning: + face along local axis (1) or - face (0)
+	// worldSide desired means dirW = (+1 if sideW else -1) along axisW.
+	// dirW = bestSign * dirLocal where dirLocal = (+1 if localSide=1 else -1)
+	const dirW = sideW ? 1 : -1;
+
+	// if bestSign * dirLocal == dirW  => dirLocal = dirW * bestSign
+	const dirLocal = dirW * bestSign;         // +1 or -1
+	const localSide = (dirLocal > 0) ? 1 : 0; // + local face?
+
+	return (bestLA | (localSide << 2)) | 0;
+}
+
+
+function pushFaceInwardOnMatrix(m, localAxis, localSide, d) {
+	if (d <= 0) return;
+
+	const o = localAxis * 4;
+	let ax = m[o + 0], ay = m[o + 1], az = m[o + 2];
+
+	const len = Math.hypot(ax, ay, az);
+	if (len <= 1e-12) return;
+
+	// shrink axis length by d
+	const newLen = Math.max(1e-6, len - d);
+	const r = newLen / len;
+
+	m[o + 0] = ax * r;
+	m[o + 1] = ay * r;
+	m[o + 2] = az * r;
+
+	// move center so only that face moves inward:
+	// localSide 1 = + face, so center shifts toward -axis by d/2
+	// localSide 0 = - face, center shifts toward +axis by d/2
+	const dir = localSide ? -1 : +1;
+	const k = dir * (0.5 * d) / len; // axis unit * (dir*d/2)
+
+	m[12] += ax * k;
+	m[13] += ay * k;
+	m[14] += az * k;
+}
+
+//# sourceURL=__/geo/cullCoplanarFaces.js
+</script>
+<script type="text/plain" data-module="__/geo/cullInsideFaces.js">
+// cullInsideFacesGrid.js
+//
+// Cull faces that are fully occluded by other cubes (AABB-orthogonal only).
+//
+// Key perf fix: replace Map<cell, Array(list)> with Map<cell, headNode> + typed head/next lists.
+//
+// Inputs:
+//   boxes         : array of state views (dense, keepCount long)
+//   keepCount     : number of dense boxes
+//   aabb          : array of views (aabb[i] is Float32Array(6))
+//   cellSize      : scene cell size
+//   eligibleKeep  : Uint8Array(keepCount) from coplanar stage
+//   killMaskKeep  : Uint8Array(keepCount) modified in-place
+//
+// Output:
+//   { survivorQuads, killedFaces, testedPairs }
+//
+
+// popcount for 6-bit masks [0..63]
+const POPCOUNT6 = (() => {
+	const t = new Uint8Array(64);
+	for (let m = 0; m < 64; m++) {
+		let x = m, c = 0;
+		while (x) { x &= (x - 1); c++; }
+		t[m] = c;
+	}
+	return t;
+})();
+
+export function cullInsideFaces({
+	boxes,
+	keepCount,
+	aabb,
+	cellSize,
+	eligibleKeep,
+	killMaskKeep,
+	epsMul = 1e-4,
+	slabMul = 4.0,
+	throwOnOOR = true,
+	// heuristic: max grid nodes per eligible cube
+	nodesPerCube = 24,
+} = {}) {
+
+	// For inclusive upper bound with no extra cell
+	const tiny = 1e-12;
+
+	// local face definition in cube space (same semantics as your pipeline)
+	const FACE_AXIS = [2, 2, 0, 0, 1, 1];
+	const FACE_SIDE = [1, 0, 1, 0, 1, 0];
+
+	// --- 1) Build cube grid: Map<cellKey, headNode> + head/next typed lists ---
+	const cellMap = new Map();
+
+	let nodeBudget = 0;
+	let eligibleCount = 0;
+
+	for (let i = 0; i < keepCount; i++) {
+		if (!eligibleKeep[i]) continue;
+		eligibleCount++;
+
+		const a = aabb[i];
+		const x0 = a[0], y0 = a[1], z0 = a[2];
+		const x1 = a[3], y1 = a[4], z1 = a[5];
+
+		const gx0 = Math.floor(x0 / cellSize);
+		const gy0 = Math.floor(y0 / cellSize);
+		const gz0 = Math.floor(z0 / cellSize);
+		const gx1 = Math.floor((x1 - tiny) / cellSize);
+		const gy1 = Math.floor((y1 - tiny) / cellSize);
+		const gz1 = Math.floor((z1 - tiny) / cellSize);
+
+		nodeBudget += (gx1 - gx0 + 1) * (gy1 - gy0 + 1) * (gz1 - gz0 + 1);
+	}
+
+	// add margin (rare numeric edge cases)
+	nodeBudget = (nodeBudget + 64) | 0;
+
+	const maxNodes = nodeBudget;
+	const next = new Int32Array(maxNodes + 1);
+	const item = new Int32Array(maxNodes + 1);
+	let nodeTop = 0;
+
+	// Safe for worldSize=20, cellSize=0.3125 -> indices ~ [-64..64]
+	const BIAS = 128;
+
+	function key3(gx, gy, gz) {
+		// range check: must be in [-128..127]
+		if (throwOnOOR) {
+			// if any axis out of [-128..127], throw
+			if (((gx + BIAS) & ~255) || ((gy + BIAS) & ~255) || ((gz + BIAS) & ~255)) {
+				throw new Error(`insideFaces grid key OOR: (${gx},${gy},${gz}) cellSize=${cellSize}`);
+			}
+		}
+		return ((gx + BIAS) & 255) |
+			(((gy + BIAS) & 255) << 8) |
+			(((gz + BIAS) & 255) << 16);
+	}
+
+	function insertCell(k, i) {
+		const head = cellMap.get(k) | 0;
+		const n = ++nodeTop;
+		if (n > maxNodes) {
+			throw new Error(`insideFaces grid overflow: nodeTop=${n} > maxNodes=${maxNodes} (eligible=${eligibleCount}, nodesPerCube=${nodesPerCube})`);
+		}
+		item[n] = i;
+		next[n] = head;
+		cellMap.set(k, n);
+	}
+
+	for (let i = 0; i < keepCount; i++) {
+		if (!eligibleKeep[i]) continue;
+
+		const a = aabb[i];
+		const x0 = a[0], y0 = a[1], z0 = a[2];
+		const x1 = a[3], y1 = a[4], z1 = a[5];
+
+		const gx0 = Math.floor(x0 / cellSize);
+		const gy0 = Math.floor(y0 / cellSize);
+		const gz0 = Math.floor(z0 / cellSize);
+		const gx1 = Math.floor((x1 - tiny) / cellSize);
+		const gy1 = Math.floor((y1 - tiny) / cellSize);
+		const gz1 = Math.floor((z1 - tiny) / cellSize);
+
+		for (let gx = gx0; gx <= gx1; gx++)
+			for (let gy = gy0; gy <= gy1; gy++)
+				for (let gz = gz0; gz <= gz1; gz++) {
+					const k = key3(gx, gy, gz);
+					insertCell(k, i);
+				}
+	}
+
+	// --- 2) Face queries + occlusion tests ---
+	const eps = Math.max(1e-6, cellSize * epsMul);
+	const slab = eps * slabMul;
+
+	const epsTouch = eps;
+	const epsDepth = slab;
+
+	// face "AABB" (actually 2 points defining the rectangle extents on 2 axes + constant plane axis)
+	const f = new Float32Array(6);
+
+	// seen/tag dedup per face query
+	const seen = new Uint32Array(keepCount);
+	let tag = 1;
+
+	let killedFaces = 0;
+	let testedPairs = 0;
+
+	for (let i = 0; i < keepCount; i++) {
+		if (!eligibleKeep[i]) continue;
+
+		const m = boxes[i];
+		const a = aabb[i];
+
+		for (let fi = 0; fi < 6; fi++) {
+			const bit = 1 << fi;
+			if (killMaskKeep[i] & bit) continue;
+
+			// map local face -> world (packed: axis<<1|side)
+			const localAxis = FACE_AXIS[fi];
+			const localSide = FACE_SIDE[fi];
+			const as = mapFaceLocalToWorldPacked(m, localAxis, localSide);
+			const axis = as >> 1;
+			const side = as & 1;
+
+			faceAABB_fromCube(a, axis, side, f);
+
+			// query AABB around face (expanded only along normal axis)
+			let qx0 = Math.min(f[0], f[3]), qx1 = Math.max(f[0], f[3]);
+			let qy0 = Math.min(f[1], f[4]), qy1 = Math.max(f[1], f[4]);
+			let qz0 = Math.min(f[2], f[5]), qz1 = Math.max(f[2], f[5]);
+
+			if (axis === 0) { qx0 -= slab; qx1 += slab; }
+			else if (axis === 1) { qy0 -= slab; qy1 += slab; }
+			else { qz0 -= slab; qz1 += slab; }
+
+			const gx0 = Math.floor(qx0 / cellSize);
+			const gy0 = Math.floor(qy0 / cellSize);
+			const gz0 = Math.floor(qz0 / cellSize);
+			const gx1 = Math.floor((qx1 - tiny) / cellSize);
+			const gy1 = Math.floor((qy1 - tiny) / cellSize);
+			const gz1 = Math.floor((qz1 - tiny) / cellSize);
+
+			tag++;
+			if (tag === 0xffffffff) { seen.fill(0); tag = 1; }
+
+			let killed = false;
+
+			for (let gx = gx0; gx <= gx1 && !killed; gx++)
+				for (let gy = gy0; gy <= gy1 && !killed; gy++)
+					for (let gz = gz0; gz <= gz1 && !killed; gz++) {
+
+						const k = key3(gx, gy, gz);
+						let n = cellMap.get(k) | 0;
+						while (n) {
+							const j = item[n] | 0;
+
+							if (j !== i && eligibleKeep[j]) {
+								if (seen[j] !== tag) {
+									seen[j] = tag;
+									testedPairs++;
+
+									if (occludesFaceByCube(aabb[j], f, axis, side, epsTouch, epsDepth)) {
+										killMaskKeep[i] |= bit;
+										killedFaces++;
+										killed = true;
+										break;
+									}
+								}
+							}
+							n = next[n] | 0;
+						}
+					}
+		}
+	}
+
+	// --- 3) Count survivors (fast popcount) ---
+	let survivorQuads = 0;
+	for (let i = 0; i < keepCount; i++) {
+		survivorQuads += 6 - POPCOUNT6[killMaskKeep[i] & 63];
+	}
+
+	return {
+		survivorQuads,
+		killedFaces,
+		testedPairs,
+		eligibleCount, 
+		nodeTop, 
+		avgCellsPerCube: nodeTop / eligibleCount
+	};
+}
+
+function occludesFaceByCube(a, f, axis, side, epsTouch, epsDepth) {
+	const cx0 = a[0], cy0 = a[1], cz0 = a[2];
+	const cx1 = a[3], cy1 = a[4], cz1 = a[5];
+
+	// tangential containment (conservative)
+	if (axis === 0) {
+		const x = f[0];
+		if (f[1] < cy0 - epsTouch || f[4] > cy1 + epsTouch) return false;
+		if (f[2] < cz0 - epsTouch || f[5] > cz1 + epsTouch) return false;
+
+		if (side) { // +X face, cube must cross plane from - to +
+			if (cx0 > x + epsTouch) return false;
+			if (cx1 < x + epsDepth) return false;
+		} else {    // -X face
+			if (cx1 < x - epsTouch) return false;
+			if (cx0 > x - epsDepth) return false;
+		}
+		return true;
+	}
+
+	if (axis === 1) {
+		const y = f[1];
+		if (f[0] < cx0 - epsTouch || f[3] > cx1 + epsTouch) return false;
+		if (f[2] < cz0 - epsTouch || f[5] > cz1 + epsTouch) return false;
+
+		if (side) {
+			if (cy0 > y + epsTouch) return false;
+			if (cy1 < y + epsDepth) return false;
+		} else {
+			if (cy1 < y - epsTouch) return false;
+			if (cy0 > y - epsDepth) return false;
+		}
+		return true;
+	}
+
+	// axis === 2
+	const z = f[2];
+	if (f[0] < cx0 - epsTouch || f[3] > cx1 + epsTouch) return false;
+	if (f[1] < cy0 - epsTouch || f[4] > cy1 + epsTouch) return false;
+
+	if (side) {
+		if (cz0 > z + epsTouch) return false;
+		if (cz1 < z + epsDepth) return false;
+	} else {
+		if (cz1 < z - epsTouch) return false;
+		if (cz0 > z - epsDepth) return false;
+	}
+	return true;
+}
+
+function faceAABB_fromCube(a, axis, side, out) {
+	const minX = a[0], minY = a[1], minZ = a[2];
+	const maxX = a[3], maxY = a[4], maxZ = a[5];
+
+	if (axis === 0) {
+		const x = side ? maxX : minX;
+		out[0] = x; out[3] = x;
+		out[1] = minY; out[4] = maxY;
+		out[2] = minZ; out[5] = maxZ;
+	} else if (axis === 1) {
+		const y = side ? maxY : minY;
+		out[0] = minX; out[3] = maxX;
+		out[1] = y; out[4] = y;
+		out[2] = minZ; out[5] = maxZ;
+	} else {
+		const z = side ? maxZ : minZ;
+		out[0] = minX; out[3] = maxX;
+		out[1] = minY; out[4] = maxY;
+		out[2] = z; out[5] = z;
+	}
+}
+
+// Return packed (axis<<1)|side where side is 0/1 in world space.
+// localAxis = 0/1/2, localSide = 0/1.
+function mapFaceLocalToWorldPacked(m, localAxis, localSide) {
+	const o = localAxis * 4;
+	const x = m[o + 0], y = m[o + 1], z = m[o + 2];
+	const ax = Math.abs(x), ay = Math.abs(y), az = Math.abs(z);
+
+	let idx = 0, aMax = ax, s = x;
+	if (ay > aMax) { aMax = ay; idx = 1; s = y; }
+	if (az > aMax) { idx = 2; s = z; }
+
+	const sign = (s >= 0) ? 1 : -1;
+	const dir = sign * (localSide ? 1 : -1);
+	const side = (dir > 0) ? 1 : 0;
+
+	return (idx << 1) | side;
+}
+//# sourceURL=__/geo/cullInsideFaces.js
+</script>
+<script type="text/plain" data-module="__/geo/geometry.js">
+// geo/geometry.js
+
+import {
+	STATE_PRIM,
+	STATE_HUE,
+	STATE_SAT,
+	STATE_BRIGHT,
+	PRIM
+} from "__/lib/CFDG.js";
+
+import { cullCoplanarFaces } from "__/geo/cullCoplanarFaces.js";
+import { cullInsideFaces } from "__/geo/cullInsideFaces.js";
+import { BUCKET_SPEC } from "__/setup.js";
+import { 
+	makeStructs 
+} from "__/lib/struct.js";
+
+import { chrono } from "__/lib/chrono.js";
+
+	// unit cube corners (local)
+	const C = [
+		[-0.5, -0.5, -0.5],
+		[0.5, -0.5, -0.5],
+		[0.5, 0.5, -0.5],
+		[-0.5, 0.5, -0.5],
+		[-0.5, -0.5, 0.5],
+		[0.5, -0.5, 0.5],
+		[0.5, 0.5, 0.5],
+		[-0.5, 0.5, 0.5]
+	];
+
+	// unit Pyramid corners
+	const CP = [
+		[-0.5, -0.5, -0.5],
+		[0.5, -0.5, -0.5],
+		[0, 0.5, 0],
+		[0, 0.5, 0],
+		[-0.5, -0.5, 0.5],
+		[0.5, -0.5, 0.5],
+		[0, 0.5, 0],
+		[0, 0.5, 0],
+	];
+
+	// faces: a,b,c,d (quad) in CCW as seen from outside
+	const F = [
+		[4, 5, 7, 6], // +Z
+		[1, 0, 2, 3], // -Z
+		[5, 1, 6, 2], // +X
+		[0, 4, 3, 7], // -X
+		[7, 6, 3, 2], // +Y
+		[0, 1, 4, 5]  // -Y
+	];
+
+
+export function computeGeo(cfdg) {
+
+	const {
+		aabb,
+		obb,
+		boxes,
+		keepCount,
+		cellSize,
+		boundsAABB,
+		boundsSphere,
+		stats
+	} = cfdg;
+
+	const { corners, rgb } = makeStructs({
+		corners: { count: keepCount, stride: 24, Type: Float32Array }, // 8*3
+		rgb: { count: keepCount, stride: 3, Type: Float32Array },
+	});
+
+	// Cull: coplanar face
+
+	chrono.module("geometry.js").start("coplanarFaces");
+	let res3 = cullCoplanarFaces({
+		boxes,
+		keepCount,
+		aabb,
+		cellSize,
+		PRIM,
+		STATE_PRIM,
+	});
+
+	chrono.stop();
+	const { killMaskKeep, eligibleKeep } = res3;
+
+	stats.CoplanarFacesCull = {
+		killedFaces: res3.stats.killedFaces,
+		survivorQuads: res3.survivorQuads,
+		maxFaces: res3.stats.maxFaces
+	};
+
+	// Cull: inside-faces 
+	chrono.start("insideFaces");
+	let res4 = cullInsideFaces({
+		boxes,
+		keepCount,
+		aabb,
+		cellSize,
+		eligibleKeep,
+		killMaskKeep,
+	});
+	chrono.stop();
+
+	stats.InsideFacesCull = {
+		killedFaces: res4.killedFaces,
+		testedPairs: res4.testedPairs,
+		survivorQuads: res4.survivorQuads,
+	};
+
+	const numQuads = res4.survivorQuads;
+
+	buildCornersAndRgb({ 
+		boxes, 
+		keepCount, 
+		corners, 
+		rgb, 
+		PRIM, 
+		STATE_PRIM, 
+		STATE_HUE, 
+		STATE_SAT, 
+		STATE_BRIGHT,
+		C, CP, F
+	});
+
+	// ------------------------------------------------------------
+	// Bucketize surviving faces 
+	// ------------------------------------------------------------
+
+	chrono.start("bucketize");
+	const quadRefs = buildQuadRefs(keepCount, killMaskKeep, numQuads);
+	const { quadKeep, quadFace } = quadRefs;
+	const bucketCount = BUCKET_SPEC.length;
+
+	// 0) Exact targets (matches your current behavior)
+	let pctSum = 0;
+	for (const s of BUCKET_SPEC) if (s.name !== "XS") pctSum += s.pct | 0;
+	if (pctSum > 100) throw new Error(`BUCKET_SPEC invalid: pct sum = ${pctSum} > 100`);
+
+	const target = new Uint32Array(bucketCount);
+	let assigned = 0;
+	let xsIndex = -1;
+
+	for (let b = 0; b < bucketCount; b++) {
+		const spec = BUCKET_SPEC[b];
+		if (spec.name === "XS") { xsIndex = b; continue; }
+		const want = Math.floor((numQuads * (spec.pct | 0)) / 100);
+		target[b] = want;
+		assigned += want;
+	}
+	if (xsIndex < 0) throw new Error("BUCKET_SPEC must contain XS bucket");
+	target[xsIndex] = numQuads - assigned;
+
+	// 1) Calibrate log2(area) range in 1 pass
+	let minL = 1e30, maxL = -1e30;
+
+	for (let qi = 0; qi < numQuads; qi++) {
+		const kii = quadKeep[qi];
+		const fi = quadFace[qi];
+		let a2 = quadArea2FromCorners(corners[kii], fi, F);
+		const L = Math.log2(a2 + 1e-30);
+		if (L < minL) minL = L;
+		if (L > maxL) maxL = L;
+	}
+
+	// Avoid degenerate range
+	const span = (maxL - minL) || 1.0;
+
+	// 2) Bin quads (O(N))
+	const NBINS = 96; // 64..128 works; 96 is a sweet spot
+	const binOfQuad = new Uint8Array(numQuads);
+	const countBin = new Uint32Array(NBINS);
+
+	const invSpan = 1.0 / span;
+
+	for (let qi = 0; qi < numQuads; qi++) {
+		const kii = quadKeep[qi];
+		const fi = quadFace[qi];
+
+		let a2 = quadArea2FromCorners(corners[kii], fi, F);
+		if (!(a2 > 0) || !Number.isFinite(a2)) a2 = 0;
+
+		const L = Math.log2(a2 + 1e-30);
+		let b = ((L - minL) * invSpan * (NBINS - 1)) | 0;
+		if (b < 0) b = 0;
+		else if (b >= NBINS) b = NBINS - 1;
+
+		binOfQuad[qi] = b;
+		countBin[b]++;
+	}
+
+	// 3) Prefix sums -> listByBin (stable packing, no allocations)
+	const startBin = new Uint32Array(NBINS);
+	let sum = 0;
+	for (let b = 0; b < NBINS; b++) {
+		startBin[b] = sum;
+		sum += countBin[b];
+	}
+
+	const cursorBin = startBin.slice();
+	const listByBin = new Uint32Array(numQuads);
+
+	for (let qi = 0; qi < numQuads; qi++) {
+		const b = binOfQuad[qi];
+		listByBin[cursorBin[b]++] = qi;
+	}
+
+	// 4) Assign buckets by consuming bins from large -> small (exact quotas)
+	const bucketOfQuad = new Uint8Array(numQuads);
+
+	let curBucket = 0;
+	let curNeed = target[curBucket];
+
+	function advanceBucket() {
+		while (curBucket < bucketCount && curNeed === 0) {
+			curBucket++;
+			curNeed = (curBucket < bucketCount) ? target[curBucket] : 0;
+		}
+	}
+
+	advanceBucket();
+
+	for (let b = NBINS - 1; b >= 0; b--) {
+		const begin = startBin[b];
+		const end = begin + countBin[b];
+
+		for (let idx = begin; idx < end; idx++) {
+			const qi = listByBin[idx];
+
+			if (curBucket >= bucketCount) {
+				bucketOfQuad[qi] = xsIndex;
+				continue;
+			}
+
+			bucketOfQuad[qi] = curBucket;
+
+			curNeed--;
+			if (curNeed === 0) advanceBucket();
+		}
+	}
+	chrono.stop();
+
+	// Build GPU buckets:
+	const buckets = computeBucketsFromCorners(
+		corners,
+		rgb,
+		quadRefs,
+		bucketOfQuad,
+		numQuads,
+		F,
+	);
+
+	return {
+		bounds: boundsSphere,
+		AABB: boundsAABB,
+		quadCount: numQuads,
+		buckets,
+		stats
+	};
+}
+
+// ------------------------------------------------------------
+// 2) Build quad references (keep-local)
+// ------------------------------------------------------------
+// Build a flat list of quads to render: for each kept box, enumerate the 6 faces
+// and skip killed faces via killMaskKeep (bitmask 0..5).
+export function buildQuadRefs(keepCount, killMaskKeep, numQuads) {
+	const quadKeep = new Uint32Array(numQuads);
+	const quadFace = new Uint8Array(numQuads);
+
+	let qi = 0;
+	for (let kii = 0; kii < keepCount; kii++) {
+		const km = killMaskKeep[kii] & 63;
+		for (let fi = 0; fi < 6; fi++) {
+			if (km & (1 << fi)) continue;
+			quadKeep[qi] = kii;
+			quadFace[qi] = fi;
+			qi++;
+		}
+	}
+
+	return { quadKeep, quadFace };
+}
+
+// ------------------------------------------------------------
+// Quad area = |(B-A) x (D-A)| (parallelogram area, i.e. 2x triangle area)
+// Quad "area^2" from cached corners: |(B-A)x(D-A)|^2
+export function quadArea2FromCorners(base, fi, F) {
+	const face = F[fi];
+
+	const a3 = face[0] * 3;
+	const b3 = face[1] * 3;
+	const d3 = face[3] * 3;
+
+	const ax = base[a3], ay = base[a3 + 1], az = base[a3 + 2];
+	const bx = base[b3], by = base[b3 + 1], bz = base[b3 + 2];
+	const dx = base[d3], dy = base[d3 + 1], dz = base[d3 + 2];
+
+	const abx = bx - ax, aby = by - ay, abz = bz - az;
+	const adx = dx - ax, ady = dy - ay, adz = dz - az;
+
+	const cx = aby * adz - abz * ady;
+	const cy = abz * adx - abx * adz;
+	const cz = abx * ady - aby * adx;
+
+	return cx * cx + cy * cy + cz * cz;
+}
+
+// ------------------------------------------------------------
+// Build GPU buckets directly from cached corners
+// ------------------------------------------------------------
+
+export function computeBucketsFromCorners(corners, rgb, quadRefs, bucketOfQuad, numQuads, F) {
+	const { quadKeep, quadFace } = quadRefs;
+
+	const buckets = [];
+	const bucketCount = BUCKET_SPEC.length;
+
+	const US = [0, 1, 1, 0, 1, 0];
+	const VT = [0, 0, 1, 0, 1, 1];
+	// quad split into 2 triangles: A B D, A D C
+	const VERT = [0, 1, 3, 0, 3, 2]; // indices in face[]
+	const U = [0, 1, 1, 0, 1, 0];
+	const V = [0, 0, 1, 0, 1, 1];
+
+	// counts
+	const counts = new Uint32Array(bucketCount);
+	for (let qi = 0; qi < numQuads; qi++) counts[bucketOfQuad[qi]]++;
+
+	// per-bucket state
+	const quadLocal = new Uint32Array(bucketCount); // how many quads already written in bucket
+	const sizeB = new Uint16Array(bucketCount);
+	const tpsB = new Uint16Array(bucketCount);
+	const halfB = new Float32Array(bucketCount);
+
+	// allocate buckets
+	for (let b = 0; b < bucketCount; b++) {
+		const quadCount = counts[b];
+		if (!quadCount) { buckets[b] = null; continue; }
+
+		const spec = BUCKET_SPEC[b];
+		const size = Math.ceil(Math.sqrt(quadCount));
+		const texelsPerSide = spec.forceTexelsPerSide ?? Math.max(1, (spec.atlasRes / size) | 0);
+		const half = 0.5 / texelsPerSide;
+
+		sizeB[b] = size;
+		tpsB[b] = texelsPerSide;
+		halfB[b] = half;
+
+		const vCount = quadCount * 6;
+		const vertexArrays = {
+			bPos: new Float32Array(vCount * 3),
+			bNor: new Float32Array(vCount * 3),
+			bUv: new Float32Array(vCount * 2),
+			bUvo: new Float32Array(vCount * 2),
+			bUvr: new Float32Array(vCount * 4),
+			bCol: new Float32Array(vCount * 3),
+		};
+
+		buckets[b] = {
+			name: spec.name,
+			vertexArrays,
+			quadCount,
+			size,
+			texelsPerSide,
+			atlasRes: spec.atlasRes,
+			vCount,
+			loadGPU: null,
+		};
+
+		buckets[b].loadGPU = function (mesh, attribs = []) {
+			for (const attrib of attribs) {
+				const buffer = mesh.addBuffer(attrib.buffer);
+				const srcArr = vertexArrays[attrib.buffer];
+				if (!srcArr) throw new Error(`${attrib.buffer} missing`);
+				buffer.data(srcArr);
+				vertexArrays[attrib.buffer] = null;
+				mesh.addAttrib(attrib);
+			}
+		};
+	}
+
+	// write pass: direct
+	for (let qi = 0; qi < numQuads; qi++) {
+
+		const b = bucketOfQuad[qi];
+		const bucket = buckets[b];
+		if (!bucket) continue;
+
+		const { bPos, bNor, bUv, bUvo, bUvr, bCol } = bucket.vertexArrays;
+
+		// ---- quad slot in bucket ----
+		const local = quadLocal[b]++;
+		const vp0 = local * 6;
+
+		const size = sizeB[b];
+		const half = halfB[b];
+
+		const s = local % size;
+		const t = (local / size) | 0;
+
+		const s0 = (s + half) / size;
+		const t0 = (t + half) / size;
+		const s1 = (s + 1 - half) / size;
+		const t1 = (t + 1 - half) / size;
+
+		const rs0 = s / size;
+		const rt0 = t / size;
+		const rs1 = (s + 1) / size;
+		const rt1 = (t + 1) / size;
+
+		// ---- geometry fetch ----
+		const kii = quadKeep[qi];
+		const fi = quadFace[qi];
+
+		const base = corners[kii];
+		const face = F[fi];
+
+		const a3 = face[0] * 3;
+		const b3 = face[1] * 3;
+		const c3 = face[2] * 3;
+		const d3 = face[3] * 3;
+
+		const ax = base[a3], ay = base[a3 + 1], az = base[a3 + 2];
+		const bx = base[b3], by = base[b3 + 1], bz = base[b3 + 2];
+		const cx = base[c3], cy = base[c3 + 1], cz = base[c3 + 2];
+
+		// ---- normal (once per quad) ----
+		const abx = bx - ax, aby = by - ay, abz = bz - az;
+		const acx = cx - ax, acy = cy - ay, acz = cz - az;
+
+		const nx = aby * acz - abz * acy;
+		const ny = abz * acx - abx * acz;
+		const nz = abx * acy - aby * acx;
+
+		const col = rgb[kii];
+
+		// ---- emit 6 vertices ----
+		for (let k = 0; k < 6; k++) {
+
+			const vp = vp0 + k;
+
+			const dst3 = vp * 3;
+			const dst2 = vp * 2;
+			const dst4 = vp * 4;
+
+			const src = face[VERT[k]] * 3;
+
+			bPos[dst3] = base[src];
+			bPos[dst3 + 1] = base[src + 1];
+			bPos[dst3 + 2] = base[src + 2];
+
+			bNor[dst3] = nx;
+			bNor[dst3 + 1] = ny;
+			bNor[dst3 + 2] = nz;
+
+			bCol[dst3] = col[0];
+			bCol[dst3 + 1] = col[1];
+			bCol[dst3 + 2] = col[2];
+
+			const us = U[k];
+			const vt = V[k];
+
+			bUv[dst2] = us ? s1 : s0;
+			bUv[dst2 + 1] = vt ? t1 : t0;
+
+			bUvo[dst2] = us ? rs1 : rs0;
+			bUvo[dst2 + 1] = vt ? rt1 : rt0;
+
+			bUvr[dst4] = rs0;
+			bUvr[dst4 + 1] = rt0;
+			bUvr[dst4 + 2] = rs1;
+			bUvr[dst4 + 3] = rt1;
+		}
+	}
+
+	// compact output (skip null buckets)
+	const out = [];
+	for (let b = 0; b < bucketCount; b++) if (buckets[b]) out.push(buckets[b]);
+	return out;
+}
+
+function buildCornersAndRgb({ boxes, keepCount, corners, rgb, PRIM, STATE_PRIM, STATE_HUE, STATE_SAT, STATE_BRIGHT, C, CP, F }) {
+
+	const f = (h, s, v, n, k = (n + h / 60) % 6) => {
+		return v - v * s * Math.max(Math.min(k, 4 - k, 1), 0);
+	};
+
+	function hsv2rgb(out, h, s, v) {
+		out[0] = f(h, s, v, 5);
+		out[1] = f(h, s, v, 3);
+		out[2] = f(h, s, v, 1);
+		return out;
+	}
+
+	const col = new Float32Array(3);
+
+	for (let id = 0; id < keepCount; id++) {
+		const m = boxes[id];
+
+		// corners
+		const base = corners[id];
+		const Cl = (m[STATE_PRIM] === PRIM.PYRAMID) ? CP : C;
+
+		// local->world: column-major mat4 * [lx ly lz 1]
+		const m0 = m[0], m1 = m[1], m2 = m[2];
+		const m4 = m[4], m5 = m[5], m6 = m[6];
+		const m8 = m[8], m9 = m[9], m10 = m[10];
+		const m12 = m[12], m13 = m[13], m14 = m[14];
+
+		for (let i = 0; i < 8; i++) {
+			const p = Cl[i];
+			const lx = p[0], ly = p[1], lz = p[2];
+
+			const oi = i * 3;
+			base[oi + 0] = m0 * lx + m4 * ly + m8 * lz + m12;
+			base[oi + 1] = m1 * lx + m5 * ly + m9 * lz + m13;
+			base[oi + 2] = m2 * lx + m6 * ly + m10 * lz + m14;
+		}
+
+		// rgb
+		hsv2rgb(col, m[STATE_HUE], m[STATE_SAT], m[STATE_BRIGHT]);
+		const c = rgb[id];
+		c[0] = col[0]; c[1] = col[1]; c[2] = col[2];
+	}
+}
+//# sourceURL=__/geo/geometry.js
+</script>
+<script type="text/plain" data-module="__/lib/camera.js">
+/**
+ * camera.js
+ *
+ * Two camera models:
+ * - OrbitCamera: interactive turntable/orbit camera with pan + dolly, plus optional "ground" constraints.
+ * - OrthoLightTight: tight-fit orthographic light camera (for shadow/AO depth), stabilized in texel space.
+ *
+ * Design goals:
+ * - Zero allocations per frame (reused vectors/matrices)
+ * - Predictable UX (clamped pitch, bounded pan, optional "never go underground")
+ * - Stable light projection (optional texel snapping to reduce shimmering)
+ */
+
+import {
+	Vec3,
+	Mat4
+} from "__/lib/math.js";
+
+const DEG = Math.PI / 180;
+const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
+
+export function createOrbitCamera(params = {}) {
+
+	// ---- setup ----
+	// Orbit camera parameters:
+	// - yaw/pitch: degrees (turntable)
+	// - radius: orbit distance around pivot
+	// - pivot: orbit center in world space
+	// - pan: additional translation applied in view basis (screen-space pan)
+	// - stopPitch: pitch clamp in degrees (prevents gimbal flips)
+	// - stopPan: optional clamp on pan (X and Y limits)
+	// - groundY + minEyeY: optional constraint to keep the camera above a ground plane
+	//   (prevents the light from going below horizon / avoids "underground" views)
+
+	const fovDeg = params.fovDeg ?? 60;
+	const near = params.near ?? 0.01;
+	const far = params.far ?? 100;
+	const yawDeg = (params.yawDeg ?? params.yaw ?? 0);
+	const pitchDeg = (params.pitchDeg ?? params.pitch ?? 20);
+	const radius = params.radius ?? 5;
+	const minRadius = params.minRadius ?? 0.01;
+	const maxRadius = params.maxRadius ?? 40;
+	const stopPitch = params.stopPitch ?? [-90, 90];
+	const stopPan = params.stopPan ?? [null, null];
+	const groundY = params.groundY ?? 0;
+	const minEyeY = params.minEyeY ?? 1.2; // above ground, minEyeY=null to "disable"
+
+	// pivot (orbit center)
+	const pivot = Vec3.create(0, 0, 0);
+
+	// Camera state (public fields):
+	// - V: view matrix
+	// - P: projection matrix
+	// - VP: combined projection * view
+	// - iV / iVP: inverses (computed on demand; used for rays / transforms)
+	const cam = {
+
+		fovDeg,
+		near,
+		far,
+		groundY,
+		minEyeY,
+		stopPitch: [stopPitch[0], stopPitch[1]],
+		stopPan: [stopPan[0], stopPan[1]],
+		minRadius,
+		maxRadius,
+		yawDeg,
+		pitchDeg,
+		radius,
+		pivot,
+		pan: Vec3.create(0, 0, 0),
+		target: Vec3.create(),
+		eye: Vec3.create(0, 0, 1),
+		up: Vec3.create(0, 1, 0),
+		V: Mat4.create(),
+		P: Mat4.create(),
+		VP: Mat4.create(),
+		iVP: Mat4.create(),
+		iV: Mat4.create(),
+		// api
+		frame,
+		invVP,
+		invV,
+		applyRotatePixels,
+		applyPanPixels,
+		applyDolly,
+		updateClipFromBounds,
+		// helpers
+		resetPan() { cam.pan[0] = cam.pan[1] = cam.pan[2] = 0; },
+		setPivot(x, y, z) { cam.pivot[0] = x; cam.pivot[1] = y; cam.pivot[2] = z; },
+	};
+
+	function pitchMinRad() { return (cam.stopPitch[0] ?? -89) * DEG; }
+	function pitchMaxRad() { return (cam.stopPitch[1] ?? +89) * DEG; }
+
+	function yawRad() { return cam.yawDeg * DEG; }
+	function pitchRad() { return cam.pitchDeg * DEG; }
+
+	// Ground constraint helpers:
+	// minEyeAbsY() is the absolute minimum allowed camera eye height.
+	// (groundY + minEyeY), or disabled when minEyeY == null.
+	function minEyeAbsY() {
+		if (cam.minEyeY == null) return -Infinity;
+		return cam.groundY + cam.minEyeY;
+	}
+
+	function updateTarget() {
+		cam.target[0] = cam.pivot[0] + cam.pan[0];
+		cam.target[1] = cam.pivot[1] + cam.pan[1];
+		cam.target[2] = cam.pivot[2] + cam.pan[2];
+	}
+
+	function updateEyeFromAngles() {
+		const yaw = yawRad();
+		const pitch = pitchRad();
+
+		const cp = Math.cos(pitch), sp = Math.sin(pitch);
+		const cy = Math.cos(yaw), sy = Math.sin(yaw);
+
+		cam.eye[0] = cam.target[0] + cam.radius * (cp * cy);
+		cam.eye[1] = cam.target[1] + cam.radius * (sp);
+		cam.eye[2] = cam.target[2] + cam.radius * (cp * sy);
+	}
+
+	function violatesGround(eyeY) {
+		return eyeY < minEyeAbsY();
+	}
+
+	function clampPitchDeg() {
+		const p = clamp(pitchRad(), pitchMinRad(), pitchMaxRad());
+		cam.pitchDeg = p / DEG;
+	}
+
+	function setPerspective(aspect) {
+		Mat4.perspective(cam.P, cam.fovDeg, aspect, cam.near, cam.far);
+	}
+
+	function invVP() {
+		return Mat4.invert(cam.iVP, cam.VP);
+	}
+
+	function invV() {
+		return Mat4.invert(cam.iV, cam.V);
+	}
+
+	function enforceMinEyeY() {
+
+		if (cam.minEyeY == null) return false;
+		const targetY = cam.pivot[1] + cam.pan[1];
+		const eyeY = targetY + cam.radius * Math.sin(pitchRad());
+		const minY = cam.groundY + cam.minEyeY;
+
+		if (eyeY < minY) {
+			cam.pan[1] += (minY - eyeY);
+			return true;
+		}
+		return false;
+	}
+
+	// --- public: rotate from pixel deltas ---
+	function applyRotatePixels(dxPx, dyPx, yawSpeedRadPerPx, pitchSpeedRadPerPx) {
+
+		// Rotate from pointer deltas.
+		// Guarantees:
+		// - pitch is clamped (stopPitch)
+		// - if ground constraint is enabled, rotation cannot move the eye below minEyeAbsY()
+		// This prevents "sun below ground" scenarios when the camera crosses overhead.
+
+		const oldYaw = yawRad();
+		const oldPitch = pitchRad();
+
+		let nyaw = oldYaw + dxPx * yawSpeedRadPerPx;
+		let npitch = oldPitch + dyPx * pitchSpeedRadPerPx;
+		npitch = clamp(npitch, pitchMinRad(), pitchMaxRad());
+
+		// Preview the new pitch to check the eye height before committing.
+		// If the new pitch would violate the ground constraint, we clamp it to the limit.
+
+		updateTarget();
+		const sp = Math.sin(npitch);
+		const eyeY = cam.target[1] + cam.radius * sp;
+
+		if (violatesGround(eyeY)) {
+			const dy = minEyeAbsY() - cam.target[1];
+			const s = dy / cam.radius;
+			if (s >= 1.0) {
+				npitch = oldPitch;
+			} else {
+				const need = Math.asin(s);
+				npitch = Math.max(need, pitchMinRad());
+			}
+		}
+
+		// commit
+		cam.yawDeg = nyaw / DEG;
+		cam.pitchDeg = npitch / DEG;
+		enforceMinEyeY();
+	}
+
+	// --- public: pan from pixel deltas using view basis (screen right/up) ---
+	function applyPanPixels(dxPx, dyPx, worldPerPixel, maxUp = null) {
+
+		// Pan from screen deltas.
+		// Uses the current view matrix basis to map screen-space motion to world-space pan:
+		// - right vector from V
+		// - up vector from V
+		// Then applies optional clamps (stopPan) and optional "keep eye above ground".
+
+		const rx = cam.V[0], ry = cam.V[4], rz = cam.V[8];
+		const ux = cam.V[1], uy = cam.V[5], uz = cam.V[9];
+		const dX = (-dxPx * rx + dyPx * ux) * worldPerPixel;
+		const dY = (-dxPx * ry + dyPx * uy) * worldPerPixel;
+		const dZ = (-dxPx * rz + dyPx * uz) * worldPerPixel;
+		const px = cam.pan[0] + dX;
+		const py = cam.pan[1] + dY;
+		const pz = cam.pan[2] + dZ;
+
+		// optional vertical pan stop
+		let npy = py;
+		const upStop = (maxUp ?? cam.stopPan[1]);
+		if (upStop != null) {
+			npy = clamp(npy, -upStop, +upStop);
+		}
+
+		// commit preview
+		cam.pan[0] = px;
+		cam.pan[1] = npy;
+		cam.pan[2] = pz;
+
+		// world X clamp
+		const maxRightX = cam.stopPan[0];
+		if (maxRightX != null) {
+			const tx = cam.pivot[0] + cam.pan[0];
+			const clampedTx = clamp(tx, -maxRightX, +maxRightX);
+			cam.pan[0] += (clampedTx - tx);
+		}
+
+	}
+
+	const _applyPanPixels = applyPanPixels;
+	cam.applyPanPixels = function (dxPx, dyPx, worldPerPixel, maxUp = null) {
+
+		const oldPanY = cam.pan[1];
+
+		_applyPanPixels(dxPx, dyPx, worldPerPixel, maxUp);
+
+		if (cam.minEyeY != null) {
+			updateTarget();
+			const eyeY = cam.target[1] + cam.radius * Math.sin(pitchRad());
+			if (violatesGround(eyeY)) {
+				cam.pan[1] = oldPanY;
+			}
+		}
+	};
+
+	// --- public: dolly (BLOCK at ground) ---
+	function applyDolly(d, speed = 0.1) {
+
+		const r = cam.radius;
+		const step = d * speed * (0.5 + 0.5 * clamp(r / 8.0, 0.0, 1.0));
+
+		const yaw = yawRad();
+		const pitch = pitchRad();
+		const cp = Math.cos(pitch);
+		const cy = Math.cos(yaw), sy = Math.sin(yaw);
+
+		const dx = cp * cy;
+		const dz = cp * sy;
+
+		let fx = -dx, fz = -dz;
+		const fl = Math.hypot(fx, fz) || 1.0;
+		fx /= fl; fz /= fl;
+
+		if (step > 0) {
+			cam.radius = clamp(cam.radius + step, cam.minRadius, cam.maxRadius);
+			enforceMinEyeY();
+			return;
+		}
+
+		const want = cam.radius + step; // step négatif
+		if (want >= cam.minRadius) {
+			cam.radius = want;
+			enforceMinEyeY();
+			return;
+		}
+
+		const consumed = cam.minRadius - cam.radius;
+		const remaining = step + consumed;
+		cam.radius = cam.minRadius;
+
+		const move = -remaining;
+		cam.pan[0] += fx * move;
+		cam.pan[2] += fz * move;
+
+		enforceMinEyeY();
+	}
+
+	// call when camera moved (rotate/pan/dolly) or on resize
+	function updateClipFromBounds(bounds, opts = {}) {
+		const r = cam.radius;
+		const br = bounds.radius;
+
+		const farMargin = opts.farMargin ?? br * 0.5;
+		const far = Math.min(opts.farMax ?? 2000, r + br * 2.0 + farMargin);
+		const ratioMax = opts.ratioMax ?? 3000;
+		const nearMinAbs = opts.nearMinAbs ?? 0.02;
+		const near = Math.max(nearMinAbs, far / ratioMax);
+
+		cam.near = near;
+		cam.far = far;
+	}
+
+	function updateView(aspect) {
+		setPerspective(aspect);
+		updateTarget();
+		updateEyeFromAngles();
+		Mat4.lookAt(cam.V, cam.eye, cam.target, cam.up);
+		Mat4.multiply(cam.VP, cam.P, cam.V);
+	}
+
+	function frame(aspect) {
+		clampPitchDeg();
+		cam.radius = clamp(cam.radius, cam.minRadius, cam.maxRadius);
+		updateView(aspect);
+		return cam.VP;
+	}
+
+	// init
+	clampPitchDeg();
+	return cam;
+}
+
+export function createOrthoLightTight(shadowRes = 2048) {
+  const eye = Vec3.create(0, 0, 0);
+  const up = Vec3.create(0, 1, 0);
+  const center = Vec3.create(0, 0, 0);
+
+  const V = Mat4.create();
+  const P = Mat4.create();
+  const VP = Mat4.create();
+
+  let radius = 1;
+
+  // scratch (zéro alloc)
+  const corners = new Float32Array(24); // 8*3
+  const tmp4 = new Float32Array(4);
+
+  function mulMat4Vec4(out4, M, x, y, z, w) {
+    out4[0] = M[0]*x + M[4]*y + M[8]*z  + M[12]*w;
+    out4[1] = M[1]*x + M[5]*y + M[9]*z  + M[13]*w;
+    out4[2] = M[2]*x + M[6]*y + M[10]*z + M[14]*w;
+    out4[3] = M[3]*x + M[7]*y + M[11]*z + M[15]*w;
+    return out4;
+  }
+
+  function fillCorners(aabb) {
+    const x0=aabb.x0, y0=aabb.y0, z0=aabb.z0;
+    const x1=aabb.x1, y1=aabb.y1, z1=aabb.z1;
+    let i=0;
+    corners[i++]=x0; corners[i++]=y0; corners[i++]=z0;
+    corners[i++]=x1; corners[i++]=y0; corners[i++]=z0;
+    corners[i++]=x0; corners[i++]=y1; corners[i++]=z0;
+    corners[i++]=x1; corners[i++]=y1; corners[i++]=z0;
+    corners[i++]=x0; corners[i++]=y0; corners[i++]=z1;
+    corners[i++]=x1; corners[i++]=y0; corners[i++]=z1;
+    corners[i++]=x0; corners[i++]=y1; corners[i++]=z1;
+    corners[i++]=x1; corners[i++]=y1; corners[i++]=z1;
+  }
+
+  function update(boundsSphere, aabb, sunDirW, opts) {
+    const c = boundsSphere.center;
+    const rSphere = boundsSphere.radius;
+    radius = rSphere;
+
+    // normalize sunDir
+    const dl = Math.hypot(sunDirW[0], sunDirW[1], sunDirW[2]) || 1;
+    const dx = sunDirW[0]/dl, dy = sunDirW[1]/dl, dz = sunDirW[2]/dl;
+
+    center[0]=c[0]; center[1]=c[1]; center[2]=c[2];
+
+    // distance suffisante (on peut garder rSphere*2)
+    const dist = rSphere * 2.0;
+    eye[0]=c[0] + dx*dist;
+    eye[1]=c[1] + dy*dist;
+    eye[2]=c[2] + dz*dist;
+
+    // up stable
+    const ay = Math.abs(dy);
+    if (ay > 0.99) { up[0]=1; up[1]=0; up[2]=0; }
+    else           { up[0]=0; up[1]=1; up[2]=0; }
+
+    Mat4.lookAt(V, eye, center, up);
+
+    // project AABB corners in light-view
+    fillCorners(aabb);
+
+    let minX=+1e30, minY=+1e30, minZ=+1e30;
+    let maxX=-1e30, maxY=-1e30, maxZ=-1e30;
+
+    for (let i=0; i<24; i+=3) {
+      mulMat4Vec4(tmp4, V, corners[i], corners[i+1], corners[i+2], 1.0);
+      const x=tmp4[0], y=tmp4[1], z=tmp4[2];
+      if (x<minX) minX=x; if (x>maxX) maxX=x;
+      if (y<minY) minY=y; if (y>maxY) maxY=y;
+      if (z<minZ) minZ=z; if (z>maxZ) maxZ=z;
+    }
+
+    const spanX = maxX - minX;
+    const spanY = maxY - minY;
+
+    // padding : par défaut 2 texels
+    let padTexels = (opts && opts.padTexels != null) ? opts.padTexels : 2;
+    if (padTexels < 0) padTexels = 0;
+
+    // world-units per texel en light-view
+    const texelX = spanX / shadowRes;
+    const texelY = spanY / shadowRes;
+    const texel  = Math.max(texelX, texelY, 1e-9);
+
+    let pad = texel * padTexels;
+    let padZ = pad;
+
+    // optional snap (stabilise le shimmer)
+    const doSnap = !!(opts && opts.snapTexels);
+    if (doSnap) {
+      const snap = 1 / texel; // texels per unit
+      const cx = (minX + maxX) * 0.5;
+      const cy = (minY + maxY) * 0.5;
+      const cxS = Math.round(cx * snap) / snap;
+      const cyS = Math.round(cy * snap) / snap;
+      const dxc = cxS - cx;
+      const dyc = cyS - cy;
+      minX += dxc; maxX += dxc;
+      minY += dyc; maxY += dyc;
+    }
+
+    const l = minX - pad, r = maxX + pad;
+    const b = minY - pad, t = maxY + pad;
+
+    // view space: forward is -Z. near/far are positive distances.
+    const near = Math.max(0.01, -maxZ - padZ);
+    const far  = (-minZ + padZ);
+
+    Mat4.ortho(P, l, r, b, t, near, far);
+    Mat4.multiply(VP, P, V);
+    return VP;
+  }
+
+  return { eye, center, up, V, P, VP, get radius(){return radius;}, update };
+}
+
+//# sourceURL=__/lib/camera.js
+</script>
+<script type="text/plain" data-module="__/lib/canvas.js">
+/**
+ * canvas.js — Canvas + DPR resize helper
+ * ------------------------------------
+ *
+ * Small utility to manage a single HTMLCanvasElement with:
+ * - devicePixelRatio handling (clamped)
+ * - resize / scroll tracking
+ * - optional resize callback
+ *
+ * The canvas size is kept in sync with its CSS size and DPR,
+ * and exposes width / height in device pixels.
+ *
+ * This module is intentionally minimal and framework-free.
+ *
+ * Usage:
+ *   import { createCanvas } from "./lib/canvas.js";
+ *   const canvas = createCanvas("#canvas", {
+ *     dprMax: 2,
+ *     onResize: (w, h) => { ... }
+ *   });
+ *
+ * Author: Gerard Ferrandez (ge1doot)
+ */
+
+const canvas = {
+	elem: null,
+	width: 0,
+	height: 0,
+	dpr: 0,
+	rect: null,
+	// API
+	resize,
+	requestResize,
+	setOnResize,
+	dispose,
+	get onResize() { return onResize; }
+};
+
+let onResize = null;
+let dprMax = 2;
+
+function updateRect() {
+	canvas.rect = canvas.elem.getBoundingClientRect();
+}
+
+function resize() {
+	canvas.dpr = Math.max(1, Math.min(dprMax, window.devicePixelRatio || 1));
+	const w = ((canvas.elem.clientWidth || window.innerWidth) * canvas.dpr) | 0;
+	const h = ((canvas.elem.clientHeight || window.innerHeight) * canvas.dpr) | 0;
+	if (w === canvas.width && h === canvas.height && canvas.rect) return;
+	canvas.width = canvas.elem.width = w;
+	canvas.height = canvas.elem.height = h;
+
+	updateRect();
+	if (onResize) onResize(w, h);
+}
+
+function requestResize() {
+	canvas.width = -1;
+	canvas.height = -1;
+	resize();
+}
+
+function setOnResize(fn, fire = false) {
+	onResize = (typeof fn === "function") ? fn : null;
+	if (fire === true) requestResize();
+	return canvas;
+}
+
+const onResizeEvt = () => resize();
+const onScrollEvt = () => updateRect();
+
+function dispose() {
+	window.removeEventListener("resize", onResizeEvt, false);
+	window.removeEventListener("scroll", onScrollEvt, true);
+}
+
+export function createCanvas(selector, options = {}) {
+	canvas.elem = document.querySelector(selector);
+	dprMax = options.dprMax ?? 2;
+	onResize = (typeof options.onResize === "function") ? options.onResize : null;
+	canvas.elem.style.touchAction = "none";
+	window.addEventListener("resize", onResizeEvt, false);
+	window.addEventListener("scroll", onScrollEvt, true);
+	requestResize();
+	return canvas;
+}
+
+//# sourceURL=__/lib/canvas.js
+</script>
+<script type="text/plain" data-module="__/lib/CFDG.js">
+/**
+ * CFDG.js — Minimal CFDG-inspired runtime (CPU)
+ * --------------------------------------------
+ *
+ * This module implements a small, fast, pragmatic subset of the “Context Free”
+ * / CFDG family of rule-based generative systems (in the spirit of Context Free
+ * Art and Structure Synth / EisenScript).
+ *
+ * Core idea:
+ * - A scene is generated by recursively expanding named rules.
+ * - Each rule call carries a local “state” (4x4 transform + HSV-ish color + flags).
+ * - Rules emit primitives (CUBE, PYRAMID) into a flat list ("boxes") consumed later
+ *   by the geometry builder / renderer.
+ *
+ * What this IS:
+ * - A compact CPU runtime optimized for speed (typed state, recycled stack states).
+ * - Weighted rule variants (stochastic choice by weights).
+ * - Ordered transforms encoded as a tiny opcode stream: [OP, args, OP, args...]
+ * - Termination controls: maxDepth, minSize, minComplexity.
+ *
+ * What this is NOT:
+ * - A full CFDG / EisenScript implementation.
+ * - No parsing of text grammars; rules are defined directly in JS (rules.js).
+ * - No context-sensitive features beyond practical depth controls.
+ *
+ * Usage:
+ *   import { CFDG } from "./lib/CFDG.js";
+ *   import { cfdgRules } from "./rules.js";
+ *   CFDG.initRules(cfdgRules);
+ *   const { boxes, stats } = CFDG.run();
+ *
+ * Inspiration / references:
+ * - Context Free Art (Chris Coyne): https://www.contextfreeart.org/
+ * - Structure Synth / EisenScript (Mikael Hvidtfeldt Christensen):
+ *   https://structuresynth.sourceforge.net/
+ *
+ * Author: Gerard Ferrandez (ge1doot)
+ */
+
+import { chrono } from "__/lib/chrono.js";
+
+import { 
+	makeStreamingContainedCull,
+	postCullContainedGlobal,
+	computeAABB_OBB,
+	makeGrid3DHeadNext
+ } from "__/geo/containedCullBoxes.js";
+
+import { 
+	makeStructArray, 
+	makeStructs 
+} from "__/lib/struct.js";
+
+// CFDG setup
+export const STATE_PRIM = 16; // primitive
+export const STATE_HUE = 17;
+export const STATE_SAT = 18;
+export const STATE_BRIGHT = 19;
+export const STATE_VISIBLE = 20;
+export const STATE_ID = 21;
+export const STATE_V = 22; // kill flag
+export const STATE_DEPTH = 23; // current depth (per rule)
+export const STATE_RULE = 24; // funcs index
+
+export const STATE_GLOBAL_DEPTH = 25; // global depth
+export const STATE_M1 = 26; // user scratch
+export const STATE_M2 = 27;
+export const STATE_M3 = 28;
+let STATE_STRIDE = 0;
+let nextDepthSlot = STATE_M3 + 1;
+
+export const PRIM = {
+	CUBE: 0,
+	PYRAMID: 1
+};
+
+// CFDG internal state
+export const rule = {};
+let boxCount = 0;
+let emitCount = 0;
+let state = null;
+let grid = null;
+let rulesSetup = null;
+let rulesExecuted = 0;
+const funcs = [];
+let seed = 0;
+let seedInit = 0;
+let minSize = 0;
+let maxDepth = 100;
+let worldSize = 100000;
+let maxBoxes = 50000;
+let cellSize = 0;
+let minComplexity = 0;
+let globalDepth = true;
+let depthSlotByRule = {};
+let streamCull = null;
+let aabbCache = null;
+let obbCache = null;
+let volCache = null;
+
+const stack = {
+	top: 0,
+	data: new Array(2048),
+	push(s) { this.data[this.top++] = s },
+	pop() {
+		const i = --this.top;
+		const s = this.data[i];
+		this.data[i] = undefined;
+		return s;
+	},
+	reset() { this.top = 0; }
+};
+Object.seal(stack);
+
+const pool = {
+	state: [],
+	top: 0,
+	size: 0,
+	alloc() {
+		return this.top > 0 ? this.state[--this.top] : new Float32Array(this.size);
+	},
+	free(s) {
+		this.state[this.top++] = s;
+	},
+	reset() {
+		this.top = 0;
+		this.state.length = 0;
+	}
+}
+Object.seal(pool);
+
+// ------------------------------------------------------------
+// Bytecode opcodes for fast ordered transforms 
+// Format: [OP, ...args, OP, ...args]
+// ------------------------------------------------------------
+export const X = 100000;
+export const Y = 100001;
+export const Z = 100002;
+export const S = 100003; // expects 3 floats: sx,sy,sz
+export const RS = 100004; // expects 3 floats: sx,sy,sz
+export const RX = 100005;
+export const RY = 100006;
+export const RZ = 100007;
+export const HUE = 100008;
+export const SAT = 100009;
+export const L = 100010;
+export const B = 100011;
+export const V = 100012;
+export const M1 = 100013;
+export const M2 = 100014;
+export const M3 = 100015;
+
+export const get = {
+	M1(s) { return s[STATE_M1]; },
+	M2(s) { return s[STATE_M2]; },
+	M3(s) { return s[STATE_M3]; },
+	SIZEX(m) { return Math.sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]); },
+	SIZEY(m) { return Math.sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]); },
+	SIZEZ(m) { return Math.sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]); },
+	SIZE(m) {
+		const sx = Math.sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+		const sy = Math.sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
+		const sz = Math.sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
+		// volume scale
+		return (sx + sy + sz) / 3;
+	},
+	X(m) { return m[0] * m[12] + m[4] * m[13] + m[8] * m[14]; },
+	Y(m) { return m[1] * m[12] + m[5] * m[13] + m[9] * m[14]; },
+	Z(m) { return m[2] * m[12] + m[6] * m[13] + m[10] * m[14]; },
+	VOLUME(m) { return get.SIZEX(m) * get.SIZEY(m) * get.SIZEZ(m); },
+	RULE_DEPTH(s) { return s[STATE_DEPTH]; },
+	DEPTH(s) {
+		const idx = globalDepth ? STATE_GLOBAL_DEPTH : STATE_DEPTH;
+		return s[idx];
+	},
+	BELOW(m, groundY = 0) {
+		const cy = m[13];
+		const ey =
+			Math.abs(m[1]) * 0.5 +
+			Math.abs(m[5]) * 0.5 +
+			Math.abs(m[9]) * 0.5;
+		const maxY = cy + ey;
+		return maxY < groundY;
+	}
+};
+
+export function random() {
+	seed = (seed * 16807) % 2147483647;
+	return (seed - 1) / 2147483646;
+}
+
+export function randpos(a) {
+	return a[Math.floor(random() * a.length)];
+}
+
+export function randint(s, e = 0) {
+	if (e === 0) {
+		e = s;
+		s = 0;
+	}
+	return Math.floor(s + random() * (e - s));
+}
+
+function applyOps(m, ops) {
+	for (let i = 0; i < ops.length;) {
+		const op = ops[i++] | 0;
+
+		switch (op) {
+			case X: {
+				const v = ops[i++];
+				m[12] += m[0] * v;
+				m[13] += m[1] * v;
+				m[14] += m[2] * v;
+			} break;
+
+			case Y: {
+				const v = ops[i++];
+				m[12] += m[4] * v;
+				m[13] += m[5] * v;
+				m[14] += m[6] * v;
+			} break;
+
+			case Z: {
+				const v = ops[i++];
+				m[12] += m[8] * v;
+				m[13] += m[9] * v;
+				m[14] += m[10] * v;
+			} break;
+
+			case S: {
+				const sx = ops[i++], sy = ops[i++], sz = ops[i++];
+				m[0] *= sx; m[1] *= sx; m[2] *= sx;
+				m[4] *= sy; m[5] *= sy; m[6] *= sy;
+				m[8] *= sz; m[9] *= sz; m[10] *= sz;
+			} break;
+
+			case RS: {
+				const sx = ops[i++], sy = ops[i++], sz = ops[i++];
+
+				let nx = Math.hypot(m[0], m[1], m[2]);
+				if (nx !== 0) { nx = 1.0 / nx; m[0] *= nx; m[1] *= nx; m[2] *= nx; }
+
+				let ny = Math.hypot(m[4], m[5], m[6]);
+				if (ny !== 0) { ny = 1.0 / ny; m[4] *= ny; m[5] *= ny; m[6] *= ny; }
+
+				let nz = Math.hypot(m[8], m[9], m[10]);
+				if (nz !== 0) { nz = 1.0 / nz; m[8] *= nz; m[9] *= nz; m[10] *= nz; }
+
+				m[0] *= sx; m[1] *= sx; m[2] *= sx;
+				m[4] *= sy; m[5] *= sy; m[6] *= sy;
+				m[8] *= sz; m[9] *= sz; m[10] *= sz;
+			} break;
+
+			case RX: {
+				const rad = Math.PI * (ops[i++] / 180);
+				const s = Math.sin(rad), c = Math.cos(rad);
+
+				const a10 = m[4], a11 = m[5], a12 = m[6];
+				const a20 = m[8], a21 = m[9], a22 = m[10];
+
+				m[4] = a10 * c + a20 * s;
+				m[5] = a11 * c + a21 * s;
+				m[6] = a12 * c + a22 * s;
+
+				m[8] = a10 * -s + a20 * c;
+				m[9] = a11 * -s + a21 * c;
+				m[10] = a12 * -s + a22 * c;
+			} break;
+
+			case RY: {
+				const rad = Math.PI * (ops[i++] / 180);
+				const s = Math.sin(rad), c = Math.cos(rad);
+
+				const a00 = m[0], a01 = m[1], a02 = m[2];
+				const a20 = m[8], a21 = m[9], a22 = m[10];
+
+				m[0] = a00 * c + a20 * -s;
+				m[1] = a01 * c + a21 * -s;
+				m[2] = a02 * c + a22 * -s;
+
+				m[8] = a00 * s + a20 * c;
+				m[9] = a01 * s + a21 * c;
+				m[10] = a02 * s + a22 * c;
+			} break;
+
+			case RZ: {
+				const rad = Math.PI * (ops[i++] / 180);
+				const s = Math.sin(rad), c = Math.cos(rad);
+
+				const a00 = m[0], a01 = m[1], a02 = m[2];
+				const a10 = m[4], a11 = m[5], a12 = m[6];
+
+				m[0] = a00 * c + a10 * s;
+				m[1] = a01 * c + a11 * s;
+				m[2] = a02 * c + a12 * s;
+
+				m[4] = a00 * -s + a10 * c;
+				m[5] = a01 * -s + a11 * c;
+				m[6] = a02 * -s + a12 * c;
+			} break;
+
+			case HUE: {
+				const v = ops[i++];
+				m[STATE_HUE] = (m[STATE_HUE] + v) % 360;
+			} break;
+
+			case SAT: {
+				const v = ops[i++];
+				const s0 = m[STATE_SAT];
+				m[STATE_SAT] = v > 0 ? (s0 + v * (1 - s0)) : (s0 + v * s0);
+			} break;
+
+			case L: {
+				m[STATE_BRIGHT] = ops[i++];
+			} break;
+
+			case B: {
+				const v = ops[i++];
+				const b0 = m[STATE_BRIGHT];
+				m[STATE_BRIGHT] = v > 0 ? (b0 + v * (1 - b0)) : (b0 + v * b0);
+			} break;
+
+			case V: {
+				m[STATE_V] = ops[i++];
+			} break;
+
+			case M1: m[STATE_M1] = ops[i++]; break;
+			case M2: m[STATE_M2] = ops[i++]; break;
+			case M3: m[STATE_M3] = ops[i++]; break;
+
+			default:
+				throw new Error("Unknown CFDG opcode: " + op);
+		}
+	}
+}
+
+function outsideWorld(m, worldSize) {
+
+	const h = worldSize * 0.5;
+
+	const px = m[12], py = m[13], pz = m[14];
+
+	const ex =
+		Math.abs(m[0]) * 0.5 +
+		Math.abs(m[4]) * 0.5 +
+		Math.abs(m[8]) * 0.5;
+
+	const ey =
+		Math.abs(m[1]) * 0.5 +
+		Math.abs(m[5]) * 0.5 +
+		Math.abs(m[9]) * 0.5;
+
+	const ez =
+		Math.abs(m[2]) * 0.5 +
+		Math.abs(m[6]) * 0.5 +
+		Math.abs(m[10]) * 0.5;
+
+	const oMinX = px - ex, oMaxX = px + ex;
+	const oMinY = py - ey, oMaxY = py + ey;
+	const oMinZ = pz - ez, oMaxZ = pz + ez;
+
+	// kill if cube is fully OR partially outside the world
+	return (
+		oMinX < -h || oMaxX > h ||
+		oMinY < -h || oMaxY > h ||
+		oMinZ < -h || oMaxZ > h
+	);
+}
+
+function size(m) {
+	return Math.min(
+		m[0] * m[0] + m[1] * m[1] + m[2] * m[2],
+		m[4] * m[4] + m[5] * m[5] + m[6] * m[6],
+		m[8] * m[8] + m[9] * m[9] + m[10] * m[10]
+	);
+}
+
+function transformState(s, ops = null) {
+	const m = pool.alloc();
+	m.set(s);
+	m[STATE_GLOBAL_DEPTH]++;
+	if (ops !== null) applyOps(m, ops);
+	if (minSize !== 0 && size(m) < minSize) m[STATE_V] = -1; // kill flag
+	return m;
+}
+
+// CFDG Primitives
+function emitPrimitive(s, ops, prim) {
+	if (boxCount >= maxBoxes) return;
+	emitCount++;
+	const id = boxCount;
+	const m = state[id];
+	m.set(s);
+
+	if (ops !== null) applyOps(m, ops);
+	if (outsideWorld(m, worldSize)) return;
+
+	m[STATE_PRIM] = prim;
+
+	// 1) compute and cache AABB/OBB
+	volCache[id] = computeAABB_OBB(aabbCache[id], obbCache[id], m);
+
+	// 2) streaming cull 
+	if (!streamCull.tryAdd(id)) return; // reject
+
+	// 3) accept
+	m[STATE_ID] = id;
+	boxCount++;
+}
+
+export function CUBE(s, ops = null) {
+	emitPrimitive(s, ops, PRIM.CUBE);
+}
+
+export function PYRAMID(s, ops = null) {
+	emitPrimitive(s, ops, PRIM.PYRAMID);
+}
+
+// --- Rules Dispatchers
+function singleRule(fnIndex, depthIndex) {
+	return (s, ops) => {
+		s = transformState(s, ops);
+		if (s[STATE_V] === -1) { pool.free(s); return; }
+		if (!globalDepth) s[STATE_DEPTH] = (s[depthIndex] += 1);
+		s[STATE_RULE] = fnIndex;
+		stack.push(s);
+	};
+}
+
+function weightedRule(fnIndices, weights, totalW, depthIndex) {
+	const n = fnIndices.length;
+	return (s, ops) => {
+		s = transformState(s, ops);
+		if (s[STATE_V] === -1) { pool.free(s); return; }
+
+		if (!globalDepth) s[STATE_DEPTH] = (s[depthIndex] += 1);
+
+		let r = random() * totalW;
+		let chosen = 0;
+		for (; chosen < n - 1; chosen++) {
+			r -= weights[chosen];
+			if (r <= 0) break;
+		}
+
+		s[STATE_RULE] = fnIndices[chosen];
+		stack.push(s);
+	};
+}
+
+function start(rules) {
+	rulesSetup = rules.setup || {};
+
+	seed = (rulesSetup.seed ?? -1) < 0 ? ((Math.random() * 10000) | 0) : rulesSetup.seed;
+	seedInit = seed;
+
+	minSize = rulesSetup.minSize ?? 0;
+	maxDepth = rulesSetup.maxDepth ?? 100;
+	minComplexity = rulesSetup.minComplexity ?? 0;
+	globalDepth = rulesSetup.globalDepth ?? true;
+
+	worldSize = rulesSetup.worldSize ?? 100000;
+	maxBoxes = rulesSetup.maxBoxes ?? 50000;
+	cellSize = worldSize / 64;
+
+	funcs.length = 0;
+	for (const k in rule) delete rule[k];
+
+	depthSlotByRule = {};
+	for (const name in rules) {
+		if (name === "setup") continue;
+		depthSlotByRule[name] = nextDepthSlot++;
+	}
+
+	STATE_STRIDE = nextDepthSlot;
+	pool.size = STATE_STRIDE;
+
+	grid = makeGrid3DHeadNext({
+		cellSize,
+		maxItems: maxBoxes,
+		maxNodes: maxBoxes * 12
+	});
+
+	state = makeStructArray(maxBoxes, STATE_STRIDE, Float32Array);
+	volCache = makeStructArray(maxBoxes, 1, Float32Array);
+	aabbCache = makeStructArray(maxBoxes, 6, Float32Array);
+	obbCache = makeStructArray(maxBoxes, 15, Float32Array);
+
+	streamCull = makeStreamingContainedCull({ grid, aabbCache, obbCache });
+
+	for (const name in rules) {
+		if (name === "setup") continue;
+
+		const r = rules[name];
+		const depthIndex = depthSlotByRule[name];
+
+		if (!Array.isArray(r)) {
+			funcs.push(r);
+			rule[name] = singleRule(funcs.length - 1, depthIndex);
+			continue;
+		}
+
+		const count = r.length >> 1;
+		const weights = new Float32Array(count);
+		const fnIndices = new Int32Array(count);
+
+		let totalW = 0.0;
+		for (let i = 0, j = 0; i < r.length; i += 2, j++) {
+			const w = +r[i] || 0;
+			weights[j] = w;
+			totalW += w;
+			funcs.push(r[i + 1]);
+			fnIndices[j] = funcs.length - 1;
+		}
+
+		if (totalW <= 0) {
+			// rule degenerates: never emits
+			rule[name] = (s, ops) => {
+				s = transformState(s, ops);
+				pool.free(s);
+			};
+		} else {
+			rule[name] = weightedRule(fnIndices, weights, totalW, depthIndex);
+		}
+	}
+	// --- run ---
+	const res = run();
+	return res;
+}
+
+function run() {
+	chrono.module("CFGD.js").start("runRules");
+	execute();
+	chrono.stop();
+
+	chrono.start("cullBoxes");
+	grid.clear(); // reuse
+	const res = postCullContainedGlobal({
+		grid,
+		aabbCache,
+		obbCache,
+		volCache,
+		state,
+		boxCount,
+		STATE_VISIBLE,
+		STATE_ID
+	});
+	chrono.stop();
+
+	// build boxes list (dense)
+	const boxes = state.filter(o => o[STATE_VISIBLE] === 1);
+	const keepCount = boxes.length;
+
+	const { aabb, obb } = makeStructs({
+		aabb: { count: keepCount, stride: 6, Type: Float32Array },
+		obb: { count: keepCount, stride: 15, Type: Float32Array },
+	});
+
+	let AABBx0 = 1e30, AABBy0 = 1e30, AABBz0 = 1e30;
+	let AABBx1 = -1e30, AABBy1 = -1e30, AABBz1 = -1e30;
+
+	for (let id = 0; id < keepCount; id++) {
+
+		const m = boxes[id];
+		const jd = m[STATE_ID] | 0;
+
+		obb[id] = obbCache[jd];
+		const a = aabb[id] = aabbCache[jd];
+
+		if (a[0] < AABBx0) AABBx0 = a[0];
+		if (a[1] < AABBy0) AABBy0 = a[1];
+		if (a[2] < AABBz0) AABBz0 = a[2];
+		if (a[3] > AABBx1) AABBx1 = a[3];
+		if (a[4] > AABBy1) AABBy1 = a[4];
+		if (a[5] > AABBz1) AABBz1 = a[5];
+
+	}
+
+	// bounds
+	const cx = (AABBx0 + AABBx1) * 0.5;
+	const cy = (AABBy0 + AABBy1) * 0.5;
+	const cz = (AABBz0 + AABBz1) * 0.5;
+	const dx = AABBx1 - cx, dy = AABBy1 - cy, dz = AABBz1 - cz;
+	const boundsAABB = {
+		x0: AABBx0, y0: AABBy0, z0: AABBz0,
+		x1: AABBx1, y1: AABBy1, z1: AABBz1
+	};
+	const boundsSphere = {
+		center: [cx, cy, cz],
+		radius: Math.hypot(dx, dy, dz)
+	};
+
+	return {
+		seed: seedInit,
+		boxes,
+		keepCount,
+		aabb,
+		obb,
+		cellSize,
+		boundsAABB,
+		boundsSphere,
+		stats: {
+			rulesExecuted,
+			emitCount,
+			boxCount,
+			keepCount,
+			boxesCull: {
+				killedStream: emitCount - boxCount,
+				KilledPost: res.killed,
+			}
+		}
+	};
+}
+
+function execute() {
+
+	seed = seedInit;
+	const startName = rulesSetup.start;
+	const minComp = minComplexity;
+	let complexity = 0;
+	let minCompLocal = minComp;
+
+	// typed identity state
+	const I = new Float32Array(STATE_STRIDE);
+	I[0] = 1;
+	I[5] = 1;
+	I[10] = 1;
+	I[15] = 1;
+	I[STATE_VISIBLE] = 1;
+	I[STATE_BRIGHT] = 1;
+
+	do {
+		complexity = 0;
+		boxCount = 0;
+		rulesExecuted = 0;
+		stack.reset();
+		pool.reset();
+		rule[startName](I, rulesSetup.transform || []);
+		const idx = globalDepth ? STATE_GLOBAL_DEPTH : STATE_DEPTH;
+
+		while (stack.top > 0 && boxCount < maxBoxes) {
+			const s = stack.pop();
+			if (s[idx] <= maxDepth) {
+				const fn = funcs[s[STATE_RULE]];
+				fn(s);
+				complexity++;
+			}
+			// recycle the state no matter what
+			pool.free(s);
+		}
+		rulesExecuted = complexity;
+
+	} while (complexity < minCompLocal--);
+
+	return state;
+
+}
+
+// ------ API ------
+export const CFDG = { start };
+//# sourceURL=__/lib/CFDG.js
+</script>
+<script type="text/plain" data-module="__/lib/chrono.js">
+class Chrono {
+	constructor(module, name) {
+		this.module = module;
+		this.name = name;
+		this.startTime = 0;
+		this.ms = 0;
+	}
+	start() {
+		this.startTime = performance.now();
+	}
+	stop() {
+		const now = performance.now();
+		this.ms += (now - this.startTime);
+		this.startTime = now;
+		return this.ms;
+	}
+}
+
+export const chrono = {
+	log: [],
+	chronos: Object.create(null),
+	currentName: "",
+	currentModule: "",
+	module(name = "") {
+		this.currentModule = name;
+		return this;
+	},
+	start(name) {
+		const nc = this.currentModule !== "" ? this.currentModule + "|" + name : name;
+		this.currentName = name;
+		if (!this.chronos[nc]) this.chronos[nc] = new Chrono(this.currentModule, name);
+		this.log.push(this.chronos[nc]);
+		this.chronos[nc].start();
+	},
+	stop(name = "") {
+		const n = name === "" ? this.currentName : name;
+		const nc = this.currentModule !== "" ? this.currentModule + "|" + n : n;
+		this.chronos[nc].stop();
+		return this.chronos[nc].ms;
+	},
+	timeline() {
+		const timeline = [];
+		for (const c of this.log) {
+			timeline.push({ module: c.module, action: c.name, startTime: Number(c.startTime.toFixed(2)), milliseconds: Number(c.ms.toFixed(2)) });
+		}
+		return timeline;
+	}
+};
+//# sourceURL=__/lib/chrono.js
+</script>
+<script type="text/plain" data-module="__/lib/controls.js">
+/**
+ * controls.js
+ *
+ * High-level camera controls with temporal easing.
+ *
+ * Motivation:
+ * - Pointer / touch events are often sparse and irregular, especially on mobile.
+ * - Applying raw deltas directly to the camera produces jitter and discontinuities.
+ *
+ * This module introduces simple 1D / 2D easing accumulators that:
+ * - Integrate input deltas over time
+ * - Apply exponential damping
+ * - Clamp velocities for stability
+ *
+ * The result is smooth, inertial camera motion that feels consistent
+ * across mouse, trackpad and touch devices.
+ */
+
+
+// Simple 1D easing accumulator.
+// - `in` collects raw input deltas
+// - `v` stores the current smoothed velocity
+// - `update()` integrates input and applies exponential damping
+function createEase1D() {
+	return {
+		v: 0,
+		in: 0,
+		add(x) { this.in += x; },
+		clear() { this.v = 0; this.in = 0; },
+		update(damp = 0.95, eps = 1e-3) {
+			// Integrate input impulse, then decay velocity.
+			// Returns false when motion is below epsilon (considered settled).
+			const x = this.in;
+			this.in = 0;
+			this.v = (this.v + x) * damp;
+			if (Math.abs(this.v) < eps) { this.v = 0; return false; }
+			return true;
+		}
+	};
+}
+
+// 2D variant of the easing accumulator (X/Y axes).
+// Used for rotation and panning.
+function createEase2D() {
+	return {
+		x: { v: 0, in: 0 },
+		y: { v: 0, in: 0 },
+		add(dx, dy) { this.x.in += dx; this.y.in += dy; },
+		clear() { this.x.v = this.x.in = 0; this.y.v = this.y.in = 0; },
+		update(damp = 0.95, eps = 1e-3) {
+			// Each axis is eased independently.
+			// Motion is considered active as long as at least one axis is non-zero.
+			const xi = this.x.in, yi = this.y.in;
+			this.x.in = 0; this.y.in = 0;
+
+			this.x.v = (this.x.v + xi) * damp;
+			this.y.v = (this.y.v + yi) * damp;
+
+			if (Math.abs(this.x.v) < eps) this.x.v = 0;
+			if (Math.abs(this.y.v) < eps) this.y.v = 0;
+
+			return (this.x.v !== 0) || (this.y.v !== 0);
+		}
+	};
+}
+
+
+/**
+ * Create camera controls bound to a pointer abstraction and an orbit camera.
+ *
+ * Inputs:
+ * - pointer: normalized pointer abstraction (mouse / touch / wheel)
+ * - cam: orbit camera instance
+ * - canvas: used for resolution-dependent scaling
+ *
+ * Outputs:
+ * - update(): integrates inputs and applies eased camera motion
+ * - reset(): clears all easing state
+ */
+export function createControls(pointer, cam, canvas, options = {}) {
+
+	// Global easing parameters.
+	// `damp` controls how fast motion decays (lower = more inertia).
+	// `eps` defines when motion is considered settled.
+	const damp = options.damp ?? 0.90;
+	const eps  = options.eps  ?? 1e-3;
+
+	const panScale   = options.panScale ?? 0.1;
+	const dollySpeed = options.dollySpeed ?? 0.00025;
+
+	// Velocity clamps (pixels per frame).
+	// These prevent extreme impulses from producing unstable camera motion.
+	const maxRotVx = options.maxRotVx ?? 80;
+	const maxRotVy = options.maxRotVy ?? 60;
+	const maxPanV  = options.maxPanV  ?? 200;
+	const maxDolV  = options.maxDolV  ?? 500;
+
+	const sense = options.sense ?? {};
+
+	// device-aware gains
+	const ROT_TOUCH_GAIN = sense.rotTouchGain ?? 0.65;
+	const PAN_TOUCH_GAIN = sense.panTouchGain ?? 0.60;
+	const DOL_TOUCH_GAIN = sense.dolTouchGain ?? 2.20;
+
+	const ROT_MOUSE_GAIN = sense.rotMouseGain ?? 1.00;
+	const PAN_MOUSE_GAIN = sense.panMouseGain ?? 1.00;
+	const DOL_MOUSE_GAIN = sense.dolMouseGain ?? 1.00;
+
+
+	const rot = createEase2D();
+	const pan = createEase2D();
+	const dol = createEase1D();
+
+	let rotSpeed = 0;
+
+	// Clamp all eased velocities to safe limits.
+	// This is a safety net against large input spikes (touch glitches, wheel bursts).
+	function clampV() {
+		if (rot.x.v >  maxRotVx) rot.x.v =  maxRotVx;
+		if (rot.x.v < -maxRotVx) rot.x.v = -maxRotVx;
+		if (rot.y.v >  maxRotVy) rot.y.v =  maxRotVy;
+		if (rot.y.v < -maxRotVy) rot.y.v = -maxRotVy;
+
+		if (pan.x.v >  maxPanV) pan.x.v =  maxPanV;
+		if (pan.x.v < -maxPanV) pan.x.v = -maxPanV;
+		if (pan.y.v >  maxPanV) pan.y.v =  maxPanV;
+		if (pan.y.v < -maxPanV) pan.y.v = -maxPanV;
+
+		if (dol.v >  maxDolV) dol.v =  maxDolV;
+		if (dol.v < -maxDolV) dol.v = -maxDolV;
+	}
+
+	/**
+	 * Update controls for the current frame.
+	 *
+	 * Steps:
+	 * 1) Accumulate raw pointer input into easing buffers
+	 * 2) Update easing state (integrate + damp)
+	 * 3) Clamp velocities
+	 * 4) Convert eased velocities into camera operations
+	 *
+	 * Returns true while motion is active (used to keep RAF alive).
+	 */
+	function update(stepDamp = damp) {
+
+		// Accumulate raw pointer deltas.
+		// Input is impulse-based (events may be sparse or bursty).
+		if (pointer.dx || pointer.dy) rot.add(pointer.dx, pointer.dy);
+		if (pointer.panX || pointer.panY) pan.add(pointer.panX, pointer.panY);
+		if (pointer.dolly) dol.add(pointer.dolly);
+
+		const aRot = rot.update(stepDamp, eps);
+		const aPan = pan.update(stepDamp, eps);
+		const aDol = dol.update(stepDamp, eps);
+
+		clampV();
+
+		const rotMag = Math.hypot(rot.x.v, rot.y.v);
+		const rotNorm = rotMag / Math.hypot(maxRotVx, maxRotVy);
+		rotSpeed += (rotNorm - rotSpeed) * 0.25;
+		if (rotSpeed < 1e-4) rotSpeed = 0;
+
+		const w = canvas.width  || 1024;
+		const h = canvas.height || 1024;
+		const isTouch = pointer.isTouch === true;
+		const rotGain = isTouch ? ROT_TOUCH_GAIN : ROT_MOUSE_GAIN;
+		const panGain = isTouch ? PAN_TOUCH_GAIN : PAN_MOUSE_GAIN;
+		const dolGain = isTouch ? DOL_TOUCH_GAIN : DOL_MOUSE_GAIN;
+		const yawSpeed   = options.yawSpeed   ?? (Math.PI / (w * 2.5));
+		const pitchSpeed = options.pitchSpeed ?? (Math.PI / (h * 2.5));
+
+		// Rotation: screen-space deltas mapped to yaw/pitch.
+		// Speeds are resolution-dependent for consistent feel across devices.
+		if (aRot) {
+			cam.applyRotatePixels(rot.x.v * rotGain, rot.y.v * rotGain, yawSpeed, pitchSpeed);
+		  }
+
+		if (aPan) {
+
+			const fov = (cam.fovDeg * Math.PI) / 180;
+			const panRefRadius = options.panRefRadius ?? 2.5;
+			const rEff = Math.max(cam.radius, panRefRadius);
+
+			// Pan speed depends on camera distance and FOV.
+			// This keeps panning perceptually consistent when zooming in/out.
+			const worldPerPixel = (2 * rEff * Math.tan(fov * 0.5)) / (canvas.height || 1);
+
+			// Apply pan in view-space using eased screen deltas.
+			cam.applyPanPixels(pan.x.v * panGain, pan.y.v * panGain, worldPerPixel * panScale);
+		}
+
+		// Dolly: eased zoom / walk motion.
+		if (aDol) {
+			cam.applyDolly(dol.v * dolGain, dollySpeed);
+		}
+
+		// Continue updating while easing is active or the pointer is still engaged.
+		// This keeps motion smooth even after input events stop.
+		return (
+			aRot || aPan || aDol ||
+			(pointer.isActive?.() ?? pointer.isDown)
+		);
+	}
+
+	// Clear all easing state (immediate stop).
+	function reset() { rot.clear(); pan.clear(); dol.clear(); rotSpeed = 0; }
+
+	return { update, reset, rotSpeed: () => Math.min(Math.max(rotSpeed, 0), 1) };
+}
+
+//# sourceURL=__/lib/controls.js
+</script>
+<script type="text/plain" data-module="__/lib/GL2Lib.js">
+/**
+ * GL2Lib — minimal WebGL2 helper with strict separation of concerns.
+ *
+ * IMPORTANT CONCEPT:
+ * - Inside this file, `gl` is the real WebGL2RenderingContext.
+ * - Outside (in the app), `gl` is NEVER the context.
+ *
+ * The application only receives a frozen enum object (numbers only),
+ * exposed as `GL.enums` and aliased as `gl` by convention:
+ *
+ *   const gl = GL.init(canvas);
+ *
+ * In the app, "gl" only contains constants (gl.FLOAT, gl.LINEAR, etc.),
+ * NOT methods. 
+ * 
+ * GL2Lib is intentionally opinionated: 
+ * - application code cannot touch the WebGL context directly.
+ * - all rendering intent is expressed declaratively, and all state mutation is centralized.
+ *
+ * Rationale:
+ * - Prevent application code from calling raw WebGL APIs directly
+ * - Centralize all state changes, bindings and side effects in this library
+ * - Make rendering code declarative and reviewable
+ * - Allow GL2Lib to evolve internally without leaking WebGL plumbing
+ *
+ * Think of this file as a tiny retained-mode driver on top of WebGL.
+ */
+
+
+// GL2Lib internal enums.
+// These are NOT WebGL enums, but high-level rendering presets
+// used to express intent (scene, depth, AO, overlay, etc.).
+const X = Object.freeze({
+	FS_COPY: 0,
+	FS_BG: 1,
+	FS_OVERLAY: 2,
+
+	FSF_CLEAR_DEPTH_AFTER: 1 << 0,
+	FSF_CLEAR_COLOR: 1 << 1,
+
+	// MESH presets
+	MESH_SOLID: 10,   // scene
+	MESH_LINES: 11,   // gl.LINES overlay
+	MESH_DEPTH: 12,   // depth prepass
+	MESH_AO: 13,      // AO accumulate pass
+
+	// flags (optional)
+	MF_NONE: 0,
+});
+
+let canvas = null;
+let elem = null;
+let gl = null; // INTERNAL ONLY
+let enums = null;
+
+const ext = Object.create(null);
+
+// ------- cached bindings ---------
+// Cached GL bindings & state.
+// All WebGL state changes go through this cache to:
+// - avoid redundant driver calls
+// - keep GL state predictable across passes
+// - make frame execution order-independent
+
+let currentProgram = null;
+let currentFbo = null;
+let currentVao = null;
+let vpW = 0, vpH = 0;
+let cmR = true, cmG = true, cmB = true, cmA = true;
+let drawColor0 = true;
+let activeUnit = -1;
+const boundTex2D = [];
+
+// ------- cached states ----------
+// Cached render states (mirrors WebGL state machine).
+// This allows idempotent setters like setDepthTest(), setBlend(), etc.
+let depthOn = false;
+let cullOn = false;
+let cullFace = -1;
+let blendMode = -1;  // 0 off, 1 add, 2 alpha
+let depthFunc = 0;
+let frontFace = -1;
+let depthMask = true;
+let scissorOn = false;
+let scX = 0, scY = 0, scW = -1, scH = -1;
+let polyOn = false, polyFactor = 0, polyUnits = 0;
+
+// fullscreen
+let emptyVao = null;
+
+// program name
+const programName = new WeakMap(); // WebGLProgram -> string
+let programId = 0;
+
+// ---- debug uniform tracking ----
+// Optional uniform validation:
+// - off   : no checks
+// - warn  : console.warn missing uniforms
+// - error : console.error missing uniforms
+// - throw : throw Error on missing uniforms
+let dbgUniformMode = "error"; // "off" | "warn" | "error" | "throw"
+
+let markUniform = function (_name, _meta) { };
+let checkUniforms = function (_program, _meta, _where) { };
+
+function setUniformDebugMode(mode) {
+	mode = mode || "off";
+	dbgUniformMode = mode;
+
+	if (mode === "off") {
+		markUniform = function (_name, _meta) { };
+		checkUniforms = function (_program, _meta, _where) { };
+		return;
+	}
+
+	markUniform = function (name, meta) {
+		// meta = per-program uniform meta object
+		const m = meta[name];
+		if (m) m.set = true;
+	};
+
+	checkUniforms = function (program, meta, where) {
+		let missing = null;
+		for (const k in meta) {
+			if (meta[k].set !== true) {
+				(missing || (missing = [])).push(k);
+			}
+		}
+		if (!missing) return;
+
+		const pname = programName.get(program) ?? "unnamed";
+		const msg =
+			`[GL2Lib] Missing uniforms (${missing.length}) @${where} in <${pname}>:\n` +
+			missing.map(n => "  - " + n).join("\n");
+
+		if (dbgUniformMode === "warn") console.warn(msg);
+		else if (dbgUniformMode === "error") console.error(msg);
+		else throw new Error(msg);
+	};
+}
+
+// ---------- init / enums ---------
+
+function init(canvasObj, options = {
+	antialias: false,
+	alpha: false,
+	premultipliedAlpha: false,
+	depth: false,
+	stencil: false,
+	preserveDrawingBuffer: false
+}) {
+	canvas = canvasObj;
+	elem = canvas.elem;
+	canvas.resize();
+
+	gl = elem.getContext("webgl2", options);
+	if (!gl) throw new Error("WebGL2 not supported");
+
+	// sane defaults
+	resetDefaults();
+
+	if (!enums) enums = buildEnums(gl);
+	return enums;
+}
+
+// Build an enum-only proxy of the WebGL context.
+// This object contains ONLY numeric constants (no functions),
+// and is safe to expose to application-level code.
+function buildEnums(ctx) {
+	const e = Object.create(null);
+	// Copy all numeric constants from WebGL2RenderingContext
+	// (e.g. FLOAT, TRIANGLES, LINEAR, DEPTH_TEST, etc.)
+	for (const k of Object.getOwnPropertyNames(Object.getPrototypeOf(ctx))) {
+		const v = ctx[k];
+		if (typeof v === "number") e[k] = v;
+	}
+	// Custom extension enums used by GL2Lib (mesh presets, FS passes, flags)
+	e.X = X;
+	return Object.freeze(e);
+}
+
+// -------------- extensions ------------
+
+function getExt(name, required = false) {
+	if (!gl) throw new Error("GL not initialized");
+	let e = ext[name];
+	if (e === undefined) {
+		e = gl.getExtension(name) || null;
+		ext[name] = e;
+	}
+	if (required && !e) throw new Error("Missing extension: " + name);
+	return e;
+}
+
+// ---------- binding helpers ------------
+
+function useProgram(p) {
+	if (currentProgram !== p) {
+		gl.useProgram(p);
+		currentProgram = p;
+	}
+}
+
+function bindVAO(vao) {
+	if (currentVao !== vao) {
+		gl.bindVertexArray(vao);
+		currentVao = vao;
+	}
+}
+
+let drawBack = false;
+
+function setDrawBuffersBack() {
+	if (drawBack) return;
+	gl.drawBuffers([gl.BACK]);
+	gl.readBuffer(gl.BACK);
+	drawBack = true;
+	drawColor0 = false;
+}
+
+function setDrawBuffersColor0() {
+	if (drawColor0) return;
+	gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+	gl.readBuffer(gl.COLOR_ATTACHMENT0);
+	drawColor0 = true;
+	drawBack = false;
+}
+
+function bindFBO(fbo, w, h) {
+	if (currentFbo !== fbo) {
+		gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+		currentFbo = fbo;
+		setColorMask(true, true, true, true);
+		setScissor(false);
+		if (fbo) setDrawBuffersColor0();
+		else setDrawBuffersBack();
+	}
+
+	w |= 0; h |= 0;
+	if (w <= 0 || h <= 0) return;
+
+	if (vpW !== w || vpH !== h) {
+		gl.viewport(0, 0, w, h);
+		vpW = w; vpH = h;
+	}
+}
+
+function bindTex2D(unit, tex) {
+	if (activeUnit !== unit) {
+		gl.activeTexture(gl.TEXTURE0 + unit);
+		activeUnit = unit;
+	}
+	if (boundTex2D[unit] !== tex) {
+		gl.bindTexture(gl.TEXTURE_2D, tex);
+		boundTex2D[unit] = tex;
+	}
+}
+
+// ----------- state API (cached) -----------
+
+function setDepthTest(on) {
+	on = !!on;
+	if (depthOn === on) return;
+	depthOn = on;
+	on ? gl.enable(gl.DEPTH_TEST) : gl.disable(gl.DEPTH_TEST);
+}
+
+function setCull(on) {
+	on = !!on;
+	if (cullOn === on) return;
+	cullOn = on;
+	on ? gl.enable(gl.CULL_FACE) : gl.disable(gl.CULL_FACE);
+}
+
+function setCullFace(mode) {
+	if (cullFace !== mode) {
+		gl.cullFace(mode);
+		cullFace = mode;
+	}
+}
+
+function setFrontFace(mode) {
+	mode |= 0;
+	if (frontFace === mode) return;
+	frontFace = mode;
+	gl.frontFace(mode);
+}
+
+function setScissor(on) {
+	on = !!on;
+	if (scissorOn === on) return;
+	scissorOn = on;
+	on ? gl.enable(gl.SCISSOR_TEST) : gl.disable(gl.SCISSOR_TEST);
+}
+
+function setScissorRect(x, y, w, h) {
+	x |= 0; y |= 0; w |= 0; h |= 0;
+	if (scX === x && scY === y && scW === w && scH === h) return;
+	scX = x; scY = y; scW = w; scH = h;
+	gl.scissor(x, y, w, h);
+}
+
+function setDepthFunc(func) {
+	func |= 0;
+	if (depthFunc === func) return;
+	depthFunc = func;
+	gl.depthFunc(func);
+}
+
+function setDepthMask(on) {
+	on = !!on;
+	if (depthMask === on) return;
+	depthMask = on;
+	gl.depthMask(on);
+}
+
+function setBlend(mode) {
+	// mode: 0/1/2 or "off"/"add"/"alpha"
+	if (mode === "off") mode = 0;
+	else if (mode === "add") mode = 1;
+	else if (mode === "alpha") mode = 2;
+	else mode = mode | 0;
+
+	if (blendMode === mode) return;
+	blendMode = mode;
+
+	if (mode === 0) {
+		gl.disable(gl.BLEND);
+		return;
+	}
+
+	gl.enable(gl.BLEND);
+	if (mode === 1) gl.blendFunc(gl.ONE, gl.ONE);
+	else gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+}
+
+function resetDefaults() {
+	setDepthTest(true);
+	setDepthFunc(gl.LEQUAL);
+	setDepthMask(true);
+	setBlend(0);
+	setCull(false);
+	setScissor(false);
+	setFrontFace(gl.CCW);
+	setCullFace(gl.BACK);
+}
+
+function setPolygonOffset(on, factor = 1, units = 1) {
+	if (polyOn !== on) {
+		polyOn = on;
+		on ? gl.enable(gl.POLYGON_OFFSET_FILL) : gl.disable(gl.POLYGON_OFFSET_FILL);
+	}
+	if (on && (polyFactor !== factor || polyUnits !== units)) {
+		polyFactor = factor; polyUnits = units;
+		gl.polygonOffset(factor, units);
+	}
+}
+
+function beginDepthPass(clearToFar = true) {
+	setBlend(0);
+	setCull(true);
+	setCullFace(gl.BACK);
+	setDepthTest(true);
+	setDepthFunc(gl.LESS);
+	setDepthMask(true);
+	setColorMask(true, true, true, true);
+
+	if (clearToFar) {
+		clearColorDepth(1, 0, 0, 1);
+	}
+}
+
+// ------- mesh draw presets --------
+// Apply a predefined render-state configuration for a mesh pass.
+// This avoids duplicating fragile GL state setup across the app.
+function applyMeshPreset(preset) {
+	switch (preset | 0) {
+		case X.MESH_SOLID: {
+			setScissor(false);
+			setColorMask(true, true, true, true);
+
+			setBlend("off");
+			setCull(true);
+			setCullFace(gl.BACK);
+			setFrontFace(gl.CCW);
+
+			setDepthTest(true);
+			setDepthFunc(gl.LEQUAL);
+			setDepthMask(true);
+			return;
+		}
+
+		case X.MESH_LINES: {
+			setScissor(false);
+			setColorMask(true, true, true, true);
+
+			setBlend("alpha");
+			setCull(false);
+			setFrontFace(gl.CCW);
+
+			setDepthTest(true);
+			setDepthFunc(gl.LEQUAL);
+			setDepthMask(false);
+			return;
+		}
+
+		case X.MESH_DEPTH: {
+			setScissor(false);
+			setColorMask(true, true, true, true);
+
+			setBlend("off");
+			setCull(true);
+			setCullFace(gl.BACK);
+			setFrontFace(gl.CCW);
+
+			setDepthTest(true);
+			setDepthFunc(gl.LEQUAL);
+			setDepthMask(true);
+			return;
+		}
+
+		case X.MESH_AO: {
+			setScissor(false);
+			setColorMask(true, true, true, true);
+
+			setBlend("alpha");
+			setCull(false);
+
+			setDepthTest(false);
+			setDepthMask(false);
+			return;
+		}
+
+		default:
+			return;
+	}
+}
+
+// ----------- shader / program -----------
+
+function compile(type, src) {
+	const sh = gl.createShader(type);
+	gl.shaderSource(sh, src);
+	gl.compileShader(sh);
+	if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+		const log = gl.getShaderInfoLog(sh);
+		gl.deleteShader(sh);
+		throw new Error(log + "\n\n" + src);
+	}
+	return sh;
+}
+
+function link(vsSrc, fsSrc) {
+	const vs = compile(gl.VERTEX_SHADER, vsSrc);
+	const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+	const pr = gl.createProgram();
+	gl.attachShader(pr, vs);
+	gl.attachShader(pr, fs);
+	gl.linkProgram(pr);
+	gl.deleteShader(vs);
+	gl.deleteShader(fs);
+	if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) {
+		const log = gl.getProgramInfoLog(pr);
+		gl.deleteProgram(pr);
+		throw new Error(log);
+	}
+	return pr;
+}
+
+// Program wrapper with automatic uniform & attribute introspection.
+// Uniform setters are generated at link time and cached per program.
+// Redundant uniform updates are automatically skipped.
+function createProgram(vsSrc, fsSrc, progName = "") {
+	// ---- debug: uniform set tracking ----
+	// uMeta tracks uniform usage for debug purposes.
+	// It allows detecting missing uniform sets at draw time.
+	const uMeta = Object.create(null);
+	vsSrc = vsSrc.replace('\r', '').replace('\n', '');
+	fsSrc = fsSrc.replace('\r', '').replace('\n', '');
+	const program = link(vsSrc, fsSrc);
+
+	const name = progName ?? `<program#${programId++}>`;
+	programName.set(program, name);
+
+	const u = Object.create(null);
+	const a = Object.create(null);
+
+	const vaoCache = new WeakMap(); // mesh > VAO
+
+	// ---- uniforms introspection ----
+	const numU = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS) | 0;
+
+	function baseName(n) {
+		const k = n.indexOf("[0]");
+		return k >= 0 ? n.slice(0, k) : n;
+	}
+
+	function makeVecUniform(program, loc, n, isInt, name) {
+		let setScalar;
+		if (!isInt) {
+			if (n === 2) setScalar = (a, b) => gl.uniform2f(loc, a, b);
+			else if (n === 3) setScalar = (a, b, c) => gl.uniform3f(loc, a, b, c);
+			else setScalar = (a, b, c, d) => gl.uniform4f(loc, a, b, c, d);
+		} else if (isUnsigned) {
+			if (n === 2) setScalar = (a, b) => gl.uniform2ui(loc, a, b);
+			else if (n === 3) setScalar = (a, b, c) => gl.uniform3ui(loc, a, b, c);
+			else setScalar = (a, b, c, d) => gl.uniform4ui(loc, a, b, c, d);
+		} else {
+			if (n === 2) setScalar = (a, b) => gl.uniform2i(loc, a, b);
+			else if (n === 3) setScalar = (a, b, c) => gl.uniform3i(loc, a, b, c);
+			else setScalar = (a, b, c, d) => gl.uniform4i(loc, a, b, c, d);
+		}
+
+		let setVec;
+		if (!isInt) {
+			if (n === 2) setVec = (v) => gl.uniform2fv(loc, v);
+			else if (n === 3) setVec = (v) => gl.uniform3fv(loc, v);
+			else setVec = (v) => gl.uniform4fv(loc, v);
+		} else if (isUnsigned) {
+			if (n === 2) setVec = (v) => gl.uniform2uiv(loc, v);
+			else if (n === 3) setVec = (v) => gl.uniform3uiv(loc, v);
+			else setVec = (v) => gl.uniform4uiv(loc, v);
+		} else {
+			if (n === 2) setVec = (v) => gl.uniform2iv(loc, v);
+			else if (n === 3) setVec = (v) => gl.uniform3iv(loc, v);
+			else setVec = (v) => gl.uniform4iv(loc, v);
+		}
+
+		// lazy cache per uniform
+		let l0 = -99.99, l1 = -99.99, l2 = -99.99, l3 = -99.99;
+
+		return {
+			set(a, b, c, d) {
+				if (
+					a === l0 &&
+					b === l1 &&
+					(n < 3 || c === l2) &&
+					(n < 4 || d === l3)
+				) return;
+
+				l0 = a; l1 = b; l2 = c; l3 = d;
+				useProgram(program);
+
+				if (n === 2) setScalar(a, b);
+				else if (n === 3) setScalar(a, b, c);
+				else setScalar(a, b, c, d);
+				markUniform(name, uMeta);
+			},
+
+			setv(v) {
+				const a = v[0], b = v[1], c = v[2], d = v[3];
+				if (
+					a === l0 &&
+					b === l1 &&
+					(n < 3 || c === l2) &&
+					(n < 4 || d === l3)
+				) return;
+
+				l0 = a; l1 = b; l2 = c; l3 = d;
+				useProgram(program);
+				setVec(v);
+				markUniform(name, uMeta);
+
+			}
+		};
+	}
+
+	function defineVecN(uObj, name, program, loc, n, isInt) {
+		const uni = makeVecUniform(program, loc, n, isInt, name);
+
+		Object.defineProperty(uObj, name, {
+			enumerable: true,
+			get() { return uni; },
+			set(v) {
+				api.use();
+				uni.setv(v);
+			}
+		});
+	}
+
+	function makeSetter(uObj, name, program, loc, type, size) {
+		// arrays (simple support)
+		if (size > 1) {
+			if (type === gl.FLOAT) return (v) => gl.uniform1fv(loc, v);
+			if (type === gl.INT || type === gl.BOOL) return (v) => gl.uniform1iv(loc, v);
+			if (type === gl.UNSIGNED_INT) return (v) => gl.uniform1uiv(loc, v);
+		}
+
+		switch (type) {
+			case gl.FLOAT: {
+				let lF = -99.99;
+				return (v) => {
+					if (v === lF) return;
+					lF = v;
+					gl.uniform1f(loc, v);
+					markUniform(name, uMeta);
+				};
+			}
+
+			case gl.INT:
+			case gl.BOOL: {
+				let lI = -999999;
+				return (v) => {
+					const iv = v | 0;
+					if (iv === lI) return;
+					lI = iv;
+					gl.uniform1i(loc, iv);
+					markUniform(name, uMeta);
+				};
+			}
+
+			case gl.UNSIGNED_INT: {
+				let lU = 0xFFFFFFFF;
+				return (v) => {
+					const uv = (v >>> 0);
+					if (uv === lU) return;
+					lU = uv;
+					gl.uniform1ui(loc, uv);
+					markUniform(name, uMeta);
+				};
+			}
+
+			// vec float
+			case gl.FLOAT_VEC2: defineVecN(uObj, name, program, loc, 2, false); return null;
+			case gl.FLOAT_VEC3: defineVecN(uObj, name, program, loc, 3, false); return null;
+			case gl.FLOAT_VEC4: defineVecN(uObj, name, program, loc, 4, false); return null;
+
+			// vec int/bool
+			case gl.INT_VEC2:
+			case gl.BOOL_VEC2: defineVecN(uObj, name, program, loc, 2, true); return null;
+
+			case gl.INT_VEC3:
+			case gl.BOOL_VEC3: defineVecN(uObj, name, program, loc, 3, true); return null;
+
+			case gl.INT_VEC4:
+			case gl.BOOL_VEC4: defineVecN(uObj, name, program, loc, 4, true); return null;
+
+			case gl.UNSIGNED_INT_VEC2: defineVecN(uObj, name, program, loc, 2, true, true); return null;
+			case gl.UNSIGNED_INT_VEC3: defineVecN(uObj, name, program, loc, 3, true, true); return null;
+			case gl.UNSIGNED_INT_VEC4: defineVecN(uObj, name, program, loc, 4, true, true); return null;
+
+			// mats
+			case gl.FLOAT_MAT2: {
+				const last = new Float32Array(4); last.fill(-1);
+				return (v) => {
+					for (let i = 0; i < 4; i++) {
+						if (v[i] !== last[i]) {
+							gl.uniformMatrix2fv(loc, false, v);
+							last.set(v);
+							markUniform(name, uMeta);
+							return;
+						}
+					}
+				};
+			}
+
+			case gl.FLOAT_MAT3: {
+				const last = new Float32Array(9); last.fill(-1);
+				return (v) => {
+					for (let i = 0; i < 9; i++) {
+						if (v[i] !== last[i]) {
+							gl.uniformMatrix3fv(loc, false, v);
+							last.set(v);
+							markUniform(name, uMeta);
+							return;
+						}
+					}
+				};
+			}
+
+			case gl.FLOAT_MAT4: {
+				const last = new Float32Array(16); last.fill(-1);
+				return (v) => {
+					for (let i = 0; i < 16; i++) {
+						if (v[i] !== last[i]) {
+							gl.uniformMatrix4fv(loc, false, v);
+							last.set(v);
+							markUniform(name, uMeta);
+							return;
+						}
+					}
+				};
+			}
+
+			// samplers uniform1i
+			case gl.SAMPLER_2D:
+			case gl.SAMPLER_CUBE:
+			case gl.SAMPLER_3D:
+			case gl.SAMPLER_2D_ARRAY:
+			case gl.INT_SAMPLER_2D:
+			case gl.UNSIGNED_INT_SAMPLER_2D:
+			case gl.INT_SAMPLER_CUBE:
+			case gl.UNSIGNED_INT_SAMPLER_CUBE: {
+				let lS = -999999;
+				return (v) => {
+					const iv = v | 0;
+					if (iv === lS) return;
+					lS = iv;
+					gl.uniform1i(loc, iv);
+					markUniform(name, uMeta);
+				};
+			}
+		}
+
+		// fallback
+		return (v) => gl.uniform1f(loc, v);
+	}
+
+	for (let i = 0; i < numU; i++) {
+		const info = gl.getActiveUniform(program, i);
+		if (!info) continue;
+		const name = baseName(info.name);
+		uMeta[name] = { set: false, type: info.type, size: info.size };
+		const loc = gl.getUniformLocation(program, info.name);
+		if (loc == null) continue;
+
+		const set = makeSetter(u, name, program, loc, info.type, info.size);
+		if (set === null) continue;
+		if (!set) continue;
+
+		Object.defineProperty(u, name, {
+			enumerable: true,
+			set(value) {
+				api.use();
+				set(value);
+			}
+		});
+	}
+
+	// ---- attributes introspection ----
+	const nA = gl.getProgramParameter(program, gl.ACTIVE_ATTRIBUTES) | 0;
+	for (let i = 0; i < nA; i++) {
+		const info = gl.getActiveAttrib(program, i);
+		if (!info) continue;
+		const name = baseName(info.name);
+		const loc = gl.getAttribLocation(program, name);
+		if (loc >= 0) a[name] = loc;
+	}
+
+	// ---- fullscreen pass (gl_VertexID) ----
+	function bindEmptyVao() {
+		if (!emptyVao) emptyVao = gl.createVertexArray();
+		bindVAO(emptyVao);
+	}
+
+	function sanitizeFS() {
+		// FS must write color
+		setColorMask(true, true, true, true);
+		// avoid "invisible" FS from leftover scissor
+		setScissor(false);
+		// stabilize winding/culling for subsequent passes
+		setFrontFace(gl.CCW);
+		setCullFace(gl.BACK);
+		// kill leftover polygonOffset from depth passes
+		setPolygonOffset(false, 0, 0);
+	}
+
+
+	function drawFS(modeOrPreset = gl.TRIANGLES, firstOrFlags = 0, count = 3) {
+		api.use();
+		bindEmptyVao();
+		sanitizeFS();
+
+		// Preset path
+		if (
+			modeOrPreset === X.FS_COPY ||
+			modeOrPreset === X.FS_BG ||
+			modeOrPreset === X.FS_OVERLAY
+		) {
+			const preset = modeOrPreset | 0;
+			const flags = firstOrFlags | 0;
+
+			switch (preset) {
+				case X.FS_BG: {
+					setDepthTest(false);
+					setDepthMask(false);
+					setCull(true);
+					setBlend("off");
+					setDepthTest(true);
+					setDepthFunc(gl.LEQUAL);
+					setDepthMask(true);
+					gl.drawArrays(gl.TRIANGLES, 0, 3);
+					if (flags & X.FSF_CLEAR_DEPTH_AFTER) clearDepth(1);
+					return api;
+				}
+
+				case X.FS_OVERLAY: {
+					setDepthTest(false);
+					setDepthMask(false);
+					setCull(false);
+					setBlend("alpha");
+					gl.drawArrays(gl.TRIANGLES, 0, 3);
+					return api;
+				}
+
+				case X.FS_COPY:
+				default: {
+					setDepthTest(false);
+					setDepthMask(false);
+					setCull(false);
+					setBlend("off");
+					gl.drawArrays(gl.TRIANGLES, 0, 3);
+					return api;
+				}
+			}
+		}
+
+		gl.drawArrays(modeOrPreset, firstOrFlags | 0, count | 0);
+		return api;
+	}
+
+	// ---- mesh binding / drawing ----
+
+	function bindMesh(mesh) {
+		api.use();
+
+		let vao = vaoCache.get(mesh);
+		if (!vao) {
+			if (!mesh) throw new Error("bindMesh: mesh is null/undefined");
+
+			vao = gl.createVertexArray();
+			vaoCache.set(mesh, vao);
+
+			gl.bindVertexArray(vao);
+
+			const list = mesh.attribs;
+			for (let i = 0; i < list.length; i++) {
+				const d = list[i];
+
+				const loc = a[d.name];
+				if (loc == null || loc < 0) continue;
+
+				const b = mesh.buffers[d.buffer];
+				if (!b) continue;
+
+				gl.bindBuffer(gl.ARRAY_BUFFER, b.buf);
+				gl.enableVertexAttribArray(loc);
+				gl.vertexAttribPointer(
+					loc,
+					d.size | 0,
+					d.type,
+					!!d.normalized,
+					d.stride | 0,
+					d.offset | 0
+				);
+				if (d.divisor) gl.vertexAttribDivisor(loc, d.divisor | 0);
+			}
+
+			const idx = mesh.index;
+			if (idx) {
+				const ib = mesh.buffers[idx.buffer];
+				if (ib) gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib.buf);
+			}
+
+			gl.bindVertexArray(null);
+		}
+
+		bindVAO(vao);
+		return api;
+	}
+
+	function draw(mesh, mode = gl.TRIANGLES, first = 0, count = null, preset = 0) {
+		checkUniforms(program, uMeta, "draw");
+
+		if (preset) applyMeshPreset(preset);
+
+		bindMesh(mesh);
+
+		let n;
+		if (count === null || count === undefined) n = mesh.vertexCount;
+		else n = Math.max(0, Math.min(count | 0, mesh.vertexCount));
+
+		gl.drawArrays(mode, first | 0, n);
+		return api;
+	}
+
+	function drawIndexed(mesh, mode = gl.TRIANGLES, count = 0, offsetBytes = 0) {
+		checkUniforms(program, uMeta, "drawIndexed");
+		bindMesh(mesh);
+		const idx = mesh.index;
+		if (!idx) throw new Error("drawIndexed: mesh has no index buffer");
+		const n = count ? count | 0 : mesh.indexCount;
+		gl.drawElements(mode, n | 0, idx.type, offsetBytes | 0);
+		return api;
+	}
+
+	const api = {
+		program,
+		name,
+		u,
+		a,
+
+		use() {
+			useProgram(program);
+			return api;
+		},
+
+		uniforms(obj) {
+			api.use();
+			for (const k in obj) {
+				if (Object.hasOwn(u, k)) {
+					u[k] = obj[k];
+				}
+			}
+			return api;
+		},
+
+		tex(samplerName, texture, unit) {
+			api.use();
+			texture.bind(unit);
+			u[samplerName] = unit;
+			return api;
+		},
+
+		bindMesh,
+		draw,
+		drawIndexed,
+		drawFS
+	};
+
+	return api;
+}
+
+// ---------- textures ----------
+
+function createTex2D(w, h, internalFormat, format, type, filter = gl.LINEAR) {
+	const tex = gl.createTexture();
+	gl.bindTexture(gl.TEXTURE_2D, tex);
+	gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+	gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+	gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+	gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+	gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, w, h, 0, format, type, null);
+	gl.bindTexture(gl.TEXTURE_2D, null);
+
+	return {
+		tex,
+		w: w | 0,
+		h: h | 0,
+		bind(unit) { bindTex2D(unit, tex); return this; },
+		dispose() { gl.deleteTexture(tex); return null; }
+	};
+}
+
+// depth texture helper for post-proc (optional usage)
+function createDepthTex2D(w, h, internalFormat, type) {
+	const tex = gl.createTexture();
+	gl.bindTexture(gl.TEXTURE_2D, tex);
+	gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+	gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+	gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+	gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+	gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, w, h, 0, gl.DEPTH_COMPONENT, type, null);
+	gl.bindTexture(gl.TEXTURE_2D, null);
+
+	return {
+		tex,
+		w: w | 0,
+		h: h | 0,
+		bind(unit) { bindTex2D(unit, tex); return this; },
+		dispose() { gl.deleteTexture(tex); return null; }
+	};
+}
+
+// ------------ targets / FBO -------------
+
+function attachColorTex(fbo, tex) {
+	gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+	gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+	gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+	gl.readBuffer(gl.COLOR_ATTACHMENT0);
+}
+
+function checkFBOComplete(fbo) {
+	const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+	if (status !== gl.FRAMEBUFFER_COMPLETE) return status;
+	return gl.FRAMEBUFFER_COMPLETE;
+}
+
+function createTarget2D(w, h, candidates, filter = gl.LINEAR) {
+
+	candidates = candidates ?? [{ internalFormat: gl.RGBA8, format: gl.RGBA, type: gl.UNSIGNED_BYTE }];
+
+	// color-only target
+	let lastStatus = 0;
+
+	for (let i = 0; i < candidates.length; i++) {
+		const c = candidates[i];
+
+		const colorTex = createTex2D(w, h, c.internalFormat, c.format, c.type, filter);
+		const fbo = gl.createFramebuffer();
+
+		attachColorTex(fbo, colorTex.tex);
+		const status = checkFBOComplete(fbo);
+		gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+		lastStatus = status;
+
+		if (status === gl.FRAMEBUFFER_COMPLETE) {
+			const api = {
+				fbo,
+				w: w | 0,
+				h: h | 0,
+				fmt: c,
+
+				colorTex,
+				depthRB: null,
+				depthTex: null,
+
+				bind() { bindFBO(fbo, api.w, api.h); return api; },
+				unbind() { bindFBO(null, canvas.width, canvas.height); return api; },
+
+				bindColor(unit = 0) { colorTex.bind(unit); return api; },
+
+				dispose() {
+					if (currentFbo === fbo) currentFbo = null;
+					gl.deleteFramebuffer(fbo);
+					colorTex.dispose();
+					return null;
+				}
+			};
+			return api;
+		}
+
+		// failed
+		gl.deleteFramebuffer(fbo);
+		colorTex.dispose();
+	}
+
+	throw new Error("FBO incomplete: " + lastStatus);
+}
+
+function createTarget2DDepthRB(w, h, candidates, filter = gl.LINEAR, depthFormat = gl.DEPTH_COMPONENT16) {
+	// color + depth renderbuffer (NOT sampleable)
+	let lastStatus = 0;
+
+	for (let i = 0; i < candidates.length; i++) {
+		const c = candidates[i];
+
+		const colorTex = createTex2D(w, h, c.internalFormat, c.format, c.type, filter);
+		const fbo = gl.createFramebuffer();
+
+		attachColorTex(fbo, colorTex.tex);
+
+		const depthRB = gl.createRenderbuffer();
+		gl.bindRenderbuffer(gl.RENDERBUFFER, depthRB);
+		gl.renderbufferStorage(gl.RENDERBUFFER, depthFormat, w, h);
+		gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRB);
+
+		const status = checkFBOComplete(fbo);
+
+		// cleanup binds
+		gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+		gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+
+		lastStatus = status;
+
+		if (status === gl.FRAMEBUFFER_COMPLETE) {
+			const api = {
+				fbo,
+				w: w | 0,
+				h: h | 0,
+				fmt: c,
+
+				colorTex,
+				depthRB,
+				depthTex: null,
+
+				bind() { bindFBO(fbo, api.w, api.h); return api; },
+				unbind() { bindFBO(null, canvas.width, canvas.height); return api; },
+
+				bindColor(unit = 0) { colorTex.bind(unit); return api; },
+
+				dispose() {
+					if (currentFbo === fbo) currentFbo = null;
+					gl.deleteFramebuffer(fbo);
+					gl.deleteRenderbuffer(depthRB);
+					colorTex.dispose();
+					return null;
+				}
+			};
+			return api;
+		}
+
+		// failed
+		gl.deleteFramebuffer(fbo);
+		gl.deleteRenderbuffer(depthRB);
+		colorTex.dispose();
+	}
+
+	throw new Error("FBO+DEPTH(RB) incomplete: " + lastStatus);
+}
+
+function createTarget2DDepthTex(w, h, candidates, filter = gl.LINEAR, depthIF = null, depthType = null) {
+	// color + depth texture (sampleable for fog/DOF/etc.)
+	// defaults:
+	// - depthIF: gl.DEPTH_COMPONENT24 (often supported), fallback gl.DEPTH_COMPONENT16
+	// - depthType: gl.UNSIGNED_INT for D24, gl.UNSIGNED_SHORT for D16
+
+	let lastStatus = 0;
+
+	const if0 = depthIF != null ? depthIF : gl.DEPTH_COMPONENT24;
+	const ty0 = depthType != null ? depthType : gl.UNSIGNED_INT;
+
+	const if1 = gl.DEPTH_COMPONENT16;
+	const ty1 = gl.UNSIGNED_SHORT;
+
+	const tries = [
+		{ internalFormat: if0, type: ty0 },
+		{ internalFormat: if1, type: ty1 }
+	];
+
+	for (let i = 0; i < candidates.length; i++) {
+		const c = candidates[i];
+
+		for (let t = 0; t < tries.length; t++) {
+			const dt = tries[t];
+
+			const colorTex = createTex2D(w, h, c.internalFormat, c.format, c.type, filter);
+			const depthTex = createDepthTex2D(w, h, dt.internalFormat, dt.type);
+			const fbo = gl.createFramebuffer();
+
+			attachColorTex(fbo, colorTex.tex);
+			gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, depthTex.tex, 0);
+
+			const status = checkFBOComplete(fbo);
+
+			gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+			lastStatus = status;
+
+			if (status === gl.FRAMEBUFFER_COMPLETE) {
+				const api = {
+					fbo,
+					w: w | 0,
+					h: h | 0,
+					fmt: c,
+
+					colorTex,
+					depthRB: null,
+					depthTex,
+
+					bind() { bindFBO(fbo, api.w, api.h); return api; },
+					unbind() { bindFBO(null, canvas.width, canvas.height); return api; },
+
+					bindColor(unit = 0) { colorTex.bind(unit); return api; },
+					bindDepth(unit = 1) { depthTex.bind(unit); return api; },
+
+					dispose() {
+						if (currentFbo === fbo) currentFbo = null;
+						gl.deleteFramebuffer(fbo);
+						colorTex.dispose();
+						depthTex.dispose();
+						return null;
+					}
+				};
+				return api;
+			}
+
+			// failed
+			gl.deleteFramebuffer(fbo);
+			colorTex.dispose();
+			depthTex.dispose();
+		}
+	}
+
+	throw new Error("FBO+DEPTH(TEX) incomplete: " + lastStatus);
+}
+
+// ------------- density target (R16F) ---------------
+
+function createDensityTarget(w, h, filter = gl.LINEAR) {
+	// requires EXT_color_buffer_float for renderable R16F
+	getExt("EXT_color_buffer_float", true);
+	// linear sampling of float textures often needs OES_texture_float_linear
+	// optional - can render to it without linear sampling
+
+	const tex = createTex2D(w, h, gl.R16F, gl.RED, gl.HALF_FLOAT, filter);
+
+	const fbo = gl.createFramebuffer();
+	attachColorTex(fbo, tex.tex);
+
+	const status = checkFBOComplete(fbo);
+	gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+	if (status !== gl.FRAMEBUFFER_COMPLETE) {
+		gl.deleteFramebuffer(fbo);
+		tex.dispose();
+		throw new Error("Density FBO incomplete: " + status);
+	}
+
+	const api = {
+		fbo,
+		w: w | 0,
+		h: h | 0,
+		fmt: { internalFormat: gl.R16F, format: gl.RED, type: gl.HALF_FLOAT },
+
+		colorTex: tex,
+		depthRB: null,
+		depthTex: null,
+
+		bind() { bindFBO(fbo, api.w, api.h); return api; },
+		unbind() { bindFBO(null, canvas.width, canvas.height); return api; },
+
+		bindColor(unit = 0) { tex.bind(unit); return api; },
+
+		dispose() {
+			if (currentFbo === fbo) currentFbo = null;
+			gl.deleteFramebuffer(fbo);
+			tex.dispose();
+			return null;
+		}
+	};
+
+	return api;
+}
+
+function createDepthTarget2D(w, h, depthIF = null, depthType = null) {
+	// Depth-only FBO (sampleable depth texture)
+	// defaults: try D24 then fallback D16
+	const if0 = depthIF != null ? depthIF : gl.DEPTH_COMPONENT24;
+	const ty0 = depthType != null ? depthType : gl.UNSIGNED_INT;
+
+	const if1 = gl.DEPTH_COMPONENT16;
+	const ty1 = gl.UNSIGNED_SHORT;
+
+	const tries = [
+		{ internalFormat: if0, type: ty0 },
+		{ internalFormat: if1, type: ty1 }
+	];
+
+	let lastStatus = 0;
+
+	for (let t = 0; t < tries.length; t++) {
+		const dt = tries[t];
+
+		const depthTex = createDepthTex2D(w, h, dt.internalFormat, dt.type);
+		const fbo = gl.createFramebuffer();
+
+		gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+		gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, depthTex.tex, 0);
+
+		// depth-only
+		gl.drawBuffers([gl.NONE]);
+		gl.readBuffer(gl.NONE);
+
+		const status = checkFBOComplete(fbo);
+
+		gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+		lastStatus = status;
+
+		if (status === gl.FRAMEBUFFER_COMPLETE) {
+			const api = {
+				fbo,
+				w: w | 0,
+				h: h | 0,
+				depthTex,
+
+				bind() { bindFBO(fbo, api.w, api.h); return api; },
+				unbind() { bindFBO(null, canvas.width, canvas.height); return api; },
+
+				bindDepth(unit = 0) { depthTex.bind(unit); return api; },
+
+				dispose() {
+					if (currentFbo === fbo) currentFbo = null;
+					gl.deleteFramebuffer(fbo);
+					depthTex.dispose();
+					return null;
+				}
+			};
+			return api;
+		}
+
+		gl.deleteFramebuffer(fbo);
+		depthTex.dispose();
+	}
+
+	throw new Error("DEPTH-ONLY FBO incomplete: " + lastStatus);
+}
+
+// ------------ misc ------------
+
+function clearColorDepth(r, g, b, a = 1, d = 1) {
+	gl.clearColor(r, g, b, a);
+	gl.clearDepth(d);
+	gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+}
+
+function clearColor(r, g, b, a = 1) {
+	gl.clearColor(r, g, b, a);
+	gl.clear(gl.COLOR_BUFFER_BIT);
+}
+
+function clearDepth(d = 1) {
+	gl.clearDepth(d);
+	gl.clear(gl.DEPTH_BUFFER_BIT);
+}
+
+function drawPoints(count) {
+	gl.drawArrays(gl.POINTS, 0, count | 0);
+}
+
+function drawFullscreenTriangle() {
+	if (!emptyVao) emptyVao = gl.createVertexArray();
+	bindVAO(emptyVao);
+	gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+// ----------- buffers / meshes ------------
+
+function createBuffer(target = gl.ARRAY_BUFFER, usage = gl.STATIC_DRAW) {
+	const buf = gl.createBuffer();
+	let byteCapacity = 0;
+
+	const api = {
+		buf,
+		target,
+		usage,
+
+		bind() {
+			gl.bindBuffer(target, buf);
+			return api;
+		},
+
+		ensureBytes(bytes) {
+			bytes |= 0;
+			if (bytes <= byteCapacity) return api;
+			gl.bindBuffer(target, buf);
+			gl.bufferData(target, bytes, usage);
+			byteCapacity = bytes;
+			return api;
+		},
+
+		data(src, delsrc = true) {
+			gl.bindBuffer(target, buf);
+			gl.bufferData(target, src, usage);
+			byteCapacity = src.byteLength | 0;
+			if (delsrc === true) src = null;
+			return api;
+		},
+
+		sub(src, countElems = 0, dstByteOffset = 0) {
+			gl.bindBuffer(target, buf);
+			gl.bufferSubData(target, dstByteOffset | 0, countElems ? src.subarray(0, countElems | 0) : src);
+			return api;
+		},
+
+		get byteCapacity() { return byteCapacity; },
+
+		dispose() {
+			gl.deleteBuffer(buf);
+			return null;
+		}
+	};
+
+	return api;
+}
+
+function createMesh() {
+	const buffers = Object.create(null);
+	const attribs = [];
+	let index = null;
+	let vertexCount = 0;
+	let indexCount = 0;
+
+	const api = {
+		buffers,
+		attribs,
+
+		addBuffer(name, target = gl.ARRAY_BUFFER, usage = gl.STATIC_DRAW) {
+			const b = createBuffer(target, usage);
+			b.name = name;
+			buffers[name] = b;
+			return b;
+		},
+
+		addAttrib(d) {
+			attribs.push({
+				name: d.name,
+				buffer: d.buffer,
+				size: d.size | 0,
+				type: d.type == null ? gl.FLOAT : d.type,
+				normalized: !!d.normalized,
+				stride: d.stride | 0,
+				offset: d.offset | 0,
+				divisor: d.divisor | 0
+			});
+			return api;
+		},
+
+		setIndex({ buffer, type = gl.UNSIGNED_SHORT, count = 0 }) {
+			index = { buffer, type };
+			indexCount = count | 0;
+			return api;
+		},
+
+		setVertexCount(n) { vertexCount = n | 0; return api; },
+		setIndexCount(n) { indexCount = n | 0; return api; },
+
+		get vertexCount() { return vertexCount; },
+		get index() { return index; },
+		get indexCount() { return indexCount; },
+
+		dispose() {
+			for (const k in buffers) buffers[k].dispose();
+			attribs.length = 0;
+			index = null;
+			vertexCount = 0;
+			indexCount = 0;
+			return null;
+		}
+	};
+
+	return api;
+}
+
+function getMaxSamples() {
+	return gl ? (gl.getParameter(gl.MAX_SAMPLES) | 0) : 0;
+}
+
+function createTarget2DMSAA(w, h, samples = 4) {
+	const maxS = gl.getParameter(gl.MAX_SAMPLES) | 0;
+	const s = Math.min(samples | 0, Math.max(1, maxS));
+
+	const fbo = gl.createFramebuffer();
+	gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+
+	const colorRB = gl.createRenderbuffer();
+	gl.bindRenderbuffer(gl.RENDERBUFFER, colorRB);
+	gl.renderbufferStorageMultisample(gl.RENDERBUFFER, s, gl.RGBA8, w, h);
+	gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, colorRB);
+
+	const depthRB = gl.createRenderbuffer();
+	gl.bindRenderbuffer(gl.RENDERBUFFER, depthRB);
+	gl.renderbufferStorageMultisample(gl.RENDERBUFFER, s, gl.DEPTH_COMPONENT16, w, h);
+	gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRB);
+
+	gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+
+	const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+	gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+	if (status !== gl.FRAMEBUFFER_COMPLETE) {
+		gl.deleteRenderbuffer(colorRB);
+		gl.deleteRenderbuffer(depthRB);
+		gl.deleteFramebuffer(fbo);
+		throw new Error("MSAA FBO incomplete: " + status);
+	}
+
+	const api = {
+		fbo,
+		w: w | 0,
+		h: h | 0,
+		samples: s,
+		colorRB,
+		depthRB,
+
+		bind() { bindFBO(fbo, api.w, api.h); return api; },
+		unbind() { bindFBO(null, canvas.width, canvas.height); return api; },
+
+		dispose() {
+			if (currentFbo === fbo) currentFbo = null;
+			gl.deleteRenderbuffer(colorRB);
+			gl.deleteRenderbuffer(depthRB);
+			gl.deleteFramebuffer(fbo);
+			return null;
+		}
+	};
+	return api;
+}
+
+function resolveMSAA(srcMSAA, dstTarget) {
+	gl.bindFramebuffer(gl.READ_FRAMEBUFFER, srcMSAA.fbo);
+	gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, dstTarget.fbo);
+	gl.blitFramebuffer(
+		0, 0, srcMSAA.w, srcMSAA.h,
+		0, 0, dstTarget.w, dstTarget.h,
+		gl.COLOR_BUFFER_BIT,
+		gl.NEAREST
+	);
+	gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+	gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+}
+
+function createTargetColor2D(w, h, filter = gl.LINEAR) {
+
+	if (!gl) throw new Error("createTargetColor2D: gl not initialized");
+	if (!gl.createTexture) throw new Error("createTargetColor2D: invalid gl context");
+
+	const tex = gl.createTexture();
+	gl.bindTexture(gl.TEXTURE_2D, tex);
+
+	// Force "no mipmaps" completeness
+	gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 0);
+	gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 0);
+
+	gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+	gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+	gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+	gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+	// Allocate level 0
+	gl.texImage2D(
+		gl.TEXTURE_2D,
+		0,
+		gl.RGBA8,
+		w,
+		h,
+		0,
+		gl.RGBA,
+		gl.UNSIGNED_BYTE,
+		null
+	);
+
+	let err = gl.getError();
+	if (err) throw new Error("createTargetColor2D: texImage2D error " + err);
+
+	const fbo = gl.createFramebuffer();
+	gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+	gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+
+	err = gl.getError();
+	if (err) throw new Error("createTargetColor2D: framebufferTexture2D error " + err);
+
+	const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+
+	// Debug: print some state if incomplete
+	if (status !== gl.FRAMEBUFFER_COMPLETE) {
+		const minF = gl.getTexParameter(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER);
+		const maxL = gl.getTexParameter(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL);
+		const baseL = gl.getTexParameter(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL);
+		gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+		gl.bindTexture(gl.TEXTURE_2D, null);
+		throw new Error(
+			"Color FBO incomplete: " + status +
+			" (minFilter=" + minF + " baseLevel=" + baseL + " maxLevel=" + maxL + ")"
+		);
+	}
+
+	gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+	gl.bindTexture(gl.TEXTURE_2D, null);
+
+	return {
+		w, h,
+		fbo,
+		colorTex: tex,
+		bind() { bindFBO(fbo, w, h); },
+		unbind() { gl.bindFramebuffer(gl.FRAMEBUFFER, null); },
+		dispose() {
+			gl.deleteTexture(tex);
+			gl.deleteFramebuffer(fbo);
+			return null;
+		}
+	};
+}
+
+function setColorMask(r, g, b, a) {
+	r = !!r; g = !!g; b = !!b; a = !!a;
+	if (r === cmR && g === cmG && b === cmB && a === cmA) return;
+	cmR = r; cmG = g; cmB = b; cmA = a;
+	gl.colorMask(r, g, b, a);
+}
+
+function fboStatusToString(status) {
+	switch (status) {
+		case 0: return "0";
+		case 36053: return "FRAMEBUFFER_COMPLETE"; // gl.FRAMEBUFFER_COMPLETE
+		case 36054: return "FRAMEBUFFER_INCOMPLETE_ATTACHMENT";
+		case 36055: return "FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT";
+		case 36057: return "FRAMEBUFFER_INCOMPLETE_DIMENSIONS";
+		case 36061: return "FRAMEBUFFER_UNSUPPORTED";
+		case 36059: return "FRAMEBUFFER_INCOMPLETE_MULTISAMPLE";
+		default: return "STATUS_" + status;
+	}
+}
+
+function assertFBOComplete(target = null, label = "") {
+	if (!gl) throw new Error("GL.debug.assertFBOComplete: gl not initialized");
+
+	// target can be:
+	// - null => current bound framebuffer (your cached currentFbo)
+	// - api returned by createTarget* (has .fbo)
+	// - raw WebGLFramebuffer (internal usage)
+	let fbo = null;
+
+	if (target === null) {
+		fbo = currentFbo; // might be null => default framebuffer
+	} else if (target && target.fbo) {
+		fbo = target.fbo;
+	} else {
+		fbo = target;
+	}
+
+	// bind the framebuffer we want to validate, then restore
+	const prev = currentFbo;
+	gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+	const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+
+	// restore previous binding using your cached helper (keeps viewport stable)
+	if (prev !== fbo) {
+		// restore with cached bindFBO to keep cache coherent
+		// (we don't know w/h here; safest: just raw bind + cache fix)
+		gl.bindFramebuffer(gl.FRAMEBUFFER, prev);
+		currentFbo = prev;
+	}
+
+	if (status !== gl.FRAMEBUFFER_COMPLETE) {
+		throw new Error(
+			"FBO incomplete"
+			+ (label ? " [" + label + "]" : "")
+			+ ": " + fboStatusToString(status)
+			+ " (" + status + ")"
+		);
+	}
+
+	const err = gl.getError();
+	if (err) {
+		throw new Error(
+			"GL error after FBO check"
+			+ (label ? " [" + label + "]" : "")
+			+ ": " + err
+		);
+	}
+
+	return true;
+}
+
+// =============== PUBLIC API ================
+
+export const GL = {
+	// init / enums
+	init,
+	get enums() { return enums; },
+
+	// ext
+	ext: { get: getExt },
+
+	// state
+	state: {
+		setBlend,
+		setDepthTest,
+		setDepthFunc,
+		setDepthMask,
+		setColorMask,
+		setCull,
+		setCullFace,
+		setFrontFace,
+		setPolygonOffset,
+		setScissor,
+		setScissorRect,
+		resetDefaults,
+
+		// optional helper for line overlay pass
+		overlayLines(depthFuncEnum) {
+			setDepthTest(true);
+			setDepthFunc(depthFuncEnum == null ? gl.LEQUAL : (depthFuncEnum | 0));
+			setDepthMask(false);
+			setBlend("alpha");
+		}
+	},
+
+	// programs
+	link,
+	createProgram,
+	useProgram,
+
+	// textures / targets
+	createTex2D,
+	createDepthTex2D,
+	createTarget2D,
+	createTargetColor2D,
+	createTarget2DDepthRB,
+	createTarget2DDepthTex,
+	createTarget2DMSAA,
+	createDensityTarget,
+	createDepthTarget2D,
+	resolveMSAA,
+	getMaxSamples,
+	beginDepthPass,
+
+	// draws
+	clearColorDepth,
+	clearColor,
+	clearDepth,
+	drawPoints,
+	drawFullscreenTriangle,
+
+	// buffers / meshes
+	createBuffer,
+	createMesh,
+
+	// low-level bind
+	bindVAO,
+	bindFBO,
+
+	debug: {
+		uniforms: {
+			get mode() { return dbgUniformMode; },
+			set mode(v) { setUniformDebugMode(v); }
+		},
+		assertFBOComplete,
+	}
+
+};
+//# sourceURL=__/lib/GL2Lib.js
+</script>
+<script type="text/plain" data-module="__/lib/math.js">
+/**
+ * math.js
+ *
+ * Minimal vector/matrix utilities for this project.
+ *
+ * Conventions:
+ * - Vectors are Float32Array (Vec2/Vec3/Vec4).
+ * - Mat4 is compatible with glMatrix / WebGL: column-major storage.
+ *   Indices layout (column-major):
+ *     [ 0  4  8 12 ]
+ *     [ 1  5  9 13 ]
+ *     [ 2  6 10 14 ]
+ *     [ 3  7 11 15 ]
+ *
+ * This matches GLSL mat4 uniforms (no transpose needed).
+ *
+ * Design goals:
+ * - No allocations in hot paths (use createScratch() for reusable temporaries).
+ * - Small, explicit helpers (only what the renderer needs).
+ */
+
+
+// Vectors are Float32Array for predictable memory layout and fast upload to WebGL.
+// Most ops follow the "out" style: functions write into an existing array to avoid allocations.
+export const Vec2 = {
+	create(x = 0, y = 0) {
+		const n = new Float32Array(2);
+		n[0] = x;
+		n[1] = y;
+		return n;
+	},
+	set(o, x, y) {
+		o[0] = x;
+		o[1] = y;
+		return o;
+	},
+	copy(o, a) {
+		o[0] = a[0];
+		o[1] = a[1];
+		return o;
+	},
+	clone(a) {
+		return Vec2.create(a[0], a[1]);
+	}
+};
+
+export const Vec3 = {
+
+	create(x = 0, y = 0, z = 0) {
+		const n = new Float32Array(3);
+		n[0] = x;
+		n[1] = y;
+		n[2] = z;
+		return n;
+	},
+
+	createFrom(v) {
+		const n = Float32Array.from(v);
+		return n;
+	},
+
+	set(o, x, y, z) {
+		o[0] = x;
+		o[1] = y;
+		o[2] = z;
+		return o;
+	},
+
+	copy(o, a) {
+		o[0] = a[0];
+		o[1] = a[1];
+		o[2] = a[2];
+		return o;
+	},
+
+	clone(a) {
+		return Vec3.create(a[0], a[1], a[2]);
+	},
+
+	// Transform point by a column-major mat4 (affine, w=1).
+	// out = M * [x y z 1]
+	transform(out, m, p) {
+		const x = p[0],	y = p[1], z = p[2];
+		out[0] = x * m[0] + y * m[4] + z * m[8] + m[12];
+		out[1] = x * m[1] + y * m[5] + z * m[9] + m[13];
+		out[2] = x * m[2] + y * m[6] + z * m[10] + m[14];
+		return out;
+	},
+
+	sub(out, a, b) {
+		out[0] = a[0] - b[0];
+		out[1] = a[1] - b[1];
+		out[2] = a[2] - b[2];
+		return out;
+	},
+
+	cross(out, a, b) {
+		const x = a[1] * b[2] - a[2] * b[1];
+		const y = a[2] * b[0] - a[0] * b[2];
+		const z = a[0] * b[1] - a[1] * b[0];
+		out[0] = x;
+		out[1] = y;
+		out[2] = z;
+		return out;
+	},
+
+	normalize(out, a) {
+		const len = Math.hypot(a[0], a[1], a[2]) || 1.0;
+		out[0] = a[0] / len;
+		out[1] = a[1] / len;
+		out[2] = a[2] / len;
+		return out;
+	},
+
+	dot(a, b) {
+		return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+	},
+
+	negative(out) {
+		out[0] = -out[0];
+		out[1] = -out[1];
+		out[2] = -out[2];
+		return out;
+	},
+	
+	// Convert a direction defined in view space (camera space) into world space
+	// using the inverse-view rotation part (column-major basis).
+	// Translation is ignored; output is normalized.
+	// Used to keep an artistic sun direction stable relative to the camera.
+	fromViewFixed(out, camV, Lvs) {
+		const x = Lvs[0], y = Lvs[1], z = Lvs[2];
+		out[0] = camV[0] * x + camV[4] * y + camV[8]  * z;
+		out[1] = camV[1] * x + camV[5] * y + camV[9]  * z;
+		out[2] = camV[2] * x + camV[6] * y + camV[10] * z;
+		this.normalize(out, out);
+		return out;
+	}
+	  
+};
+
+export const Vec4 = {
+	create(x = 0, y = 0, z = 0, w = 0) {
+		const n = new Float32Array(4);
+		n[0] = x;
+		n[1] = y;
+		n[2] = z;
+		n[3] = w;
+		return n;
+	},
+	set(o, x, y, z, w) {
+		o[0] = x;
+		o[1] = y;
+		o[2] = z;
+		o[3] = w;
+		return o;
+	},
+	copy(o, a) {
+		o[0] = a[0];
+		o[1] = a[1];
+		o[2] = a[2];
+		o[3] = a[3];
+		return o;
+	},
+	clone(a) {
+		return Vec4.create(a[0], a[1], a[2], a[3]);
+	}
+};
+
+// Scratch allocator: pre-alloc reusable vectors/matrices by name.
+// This avoids per-frame allocations in render / camera / AO code.
+export function createScratch() {
+
+	const s = {
+		v2: {},
+		v3: {},
+		m4: {}
+	};
+
+	s.addV2 = (name) => {
+		if (s.v2[name]) throw new Error(`scratch v2 already exists: ${name}`);
+		return (s.v2[name] = new Float32Array(2));
+	};
+
+	s.addV3 = (name) => {
+		if (s.v3[name]) throw new Error(`scratch v3 already exists: ${name}`);
+		return (s.v3[name] = new Float32Array(3));
+	};
+
+	s.addM4 = (name) => {
+		if (s.m4[name]) throw new Error(`scratch m4 already exists: ${name}`);
+		const m = new Float32Array(16);
+		m[0] = m[5] = m[10] = m[15] = 1;
+		return (s.m4[name] = m);
+	};
+
+	// --- batch helpers ---
+	// s.addV3s("a","b") returns the dictionary (s.v3) for convenient destructuring.
+	s.addV2s = (...names) => {
+		for (const n of names) s.v2[n] = s.addV2(n);
+		return s.v2;
+	}
+	s.addV3s = (...names) => {
+		for (const n of names) s.v3[n] = s.addV3(n);
+		return s.v3;
+	}
+	s.addM4s = (...names) => {
+		for (const n of names) s.m4[n] = s.addM4(n);
+		return s.m4;
+	}
+
+	return s;
+}
+
+// Mat4 implementation derived from glMatrix-style code.
+// Column-major, WebGL-friendly.
+// IMPORTANT: multiply(out, a, b) computes out = a * b (same convention as glMatrix).
+// In this project we typically build VP as: VP = P * V
+export const Mat4 = {
+
+	create() {
+		const out = new Float32Array(16);
+		out[0] = 1;
+		out[5] = 1;
+		out[10] = 1;
+		out[15] = 1;
+		return out;
+	},
+
+	setIdentity(out) {
+		out[0] = 1;
+		out[1] = 0;
+		out[2] = 0;
+		out[3] = 0;
+		out[4] = 0;
+		out[5] = 1;
+		out[6] = 0;
+		out[7] = 0;
+		out[8] = 0;
+		out[9] = 0;
+		out[10] = 1;
+		out[11] = 0;
+		out[12] = 0;
+		out[13] = 0;
+		out[14] = 0;
+		out[15] = 1;
+		return out;
+	},
+
+	copy(out, a) {
+		out.set(a);
+		return out;
+	},
+
+	// out = a * b (column-major). Safe when out === a or out === b? (not guaranteed here).
+	multiply(out, a, b) {
+		const o = out;
+
+		const a00 = a[0],
+			a01 = a[1],
+			a02 = a[2],
+			a03 = a[3];
+		const a10 = a[4],
+			a11 = a[5],
+			a12 = a[6],
+			a13 = a[7];
+		const a20 = a[8],
+			a21 = a[9],
+			a22 = a[10],
+			a23 = a[11];
+		const a30 = a[12],
+			a31 = a[13],
+			a32 = a[14],
+			a33 = a[15];
+
+		let b0, b1, b2, b3;
+
+		b0 = b[0];
+		b1 = b[1];
+		b2 = b[2];
+		b3 = b[3];
+		o[0] = b0 * a00 + b1 * a10 + b2 * a20 + b3 * a30;
+		o[1] = b0 * a01 + b1 * a11 + b2 * a21 + b3 * a31;
+		o[2] = b0 * a02 + b1 * a12 + b2 * a22 + b3 * a32;
+		o[3] = b0 * a03 + b1 * a13 + b2 * a23 + b3 * a33;
+
+		b0 = b[4];
+		b1 = b[5];
+		b2 = b[6];
+		b3 = b[7];
+		o[4] = b0 * a00 + b1 * a10 + b2 * a20 + b3 * a30;
+		o[5] = b0 * a01 + b1 * a11 + b2 * a21 + b3 * a31;
+		o[6] = b0 * a02 + b1 * a12 + b2 * a22 + b3 * a32;
+		o[7] = b0 * a03 + b1 * a13 + b2 * a23 + b3 * a33;
+
+		b0 = b[8];
+		b1 = b[9];
+		b2 = b[10];
+		b3 = b[11];
+		o[8] = b0 * a00 + b1 * a10 + b2 * a20 + b3 * a30;
+		o[9] = b0 * a01 + b1 * a11 + b2 * a21 + b3 * a31;
+		o[10] = b0 * a02 + b1 * a12 + b2 * a22 + b3 * a32;
+		o[11] = b0 * a03 + b1 * a13 + b2 * a23 + b3 * a33;
+
+		b0 = b[12];
+		b1 = b[13];
+		b2 = b[14];
+		b3 = b[15];
+		o[12] = b0 * a00 + b1 * a10 + b2 * a20 + b3 * a30;
+		o[13] = b0 * a01 + b1 * a11 + b2 * a21 + b3 * a31;
+		o[14] = b0 * a02 + b1 * a12 + b2 * a22 + b3 * a32;
+		o[15] = b0 * a03 + b1 * a13 + b2 * a23 + b3 * a33;
+
+		return o;
+	},
+
+	invert(out, m) {
+		const a00 = m[0], a01 = m[1], a02 = m[2], a03 = m[3];
+		const a10 = m[4], a11 = m[5], a12 = m[6], a13 = m[7];
+		const a20 = m[8], a21 = m[9], a22 = m[10], a23 = m[11];
+		const a30 = m[12], a31 = m[13], a32 = m[14], a33 = m[15];
+
+		const b00 = a00 * a11 - a01 * a10;
+		const b01 = a00 * a12 - a02 * a10;
+		const b02 = a00 * a13 - a03 * a10;
+		const b03 = a01 * a12 - a02 * a11;
+		const b04 = a01 * a13 - a03 * a11;
+		const b05 = a02 * a13 - a03 * a12;
+		const b06 = a20 * a31 - a21 * a30;
+		const b07 = a20 * a32 - a22 * a30;
+		const b08 = a20 * a33 - a23 * a30;
+		const b09 = a21 * a32 - a22 * a31;
+		const b10 = a21 * a33 - a23 * a31;
+		const b11 = a22 * a33 - a23 * a32;
+
+		let det =
+			b00 * b11 -
+			b01 * b10 +
+			b02 * b09 +
+			b03 * b08 -
+			b04 * b07 +
+			b05 * b06;
+
+		if (!det) return null;
+		det = 1.0 / det;
+
+		out[0] = (a11 * b11 - a12 * b10 + a13 * b09) * det;
+		out[1] = (-a01 * b11 + a02 * b10 - a03 * b09) * det;
+		out[2] = (a31 * b05 - a32 * b04 + a33 * b03) * det;
+		out[3] = (-a21 * b05 + a22 * b04 - a23 * b03) * det;
+
+		out[4] = (-a10 * b11 + a12 * b08 - a13 * b07) * det;
+		out[5] = (a00 * b11 - a02 * b08 + a03 * b07) * det;
+		out[6] = (-a30 * b05 + a32 * b02 - a33 * b01) * det;
+		out[7] = (a20 * b05 - a22 * b02 + a23 * b01) * det;
+
+		out[8] = (a10 * b10 - a11 * b08 + a13 * b06) * det;
+		out[9] = (-a00 * b10 + a01 * b08 - a03 * b06) * det;
+		out[10] = (a30 * b04 - a31 * b02 + a33 * b00) * det;
+		out[11] = (-a20 * b04 + a21 * b02 - a23 * b00) * det;
+
+		out[12] = (-a10 * b09 + a11 * b07 - a12 * b06) * det;
+		out[13] = (a00 * b09 - a01 * b07 + a02 * b06) * det;
+		out[14] = (-a30 * b03 + a31 * b01 - a32 * b00) * det;
+		out[15] = (a20 * b03 - a21 * b01 + a22 * b00) * det;
+
+		return out;
+	},
+
+	// Perspective projection matrix (OpenGL/WebGL clip space, z in [-1..1] after divide).
+	perspective(out, fovDeg, aspect, near, far) {
+		const fov = (fovDeg * Math.PI) / 180;
+		const f = 1.0 / Math.tan(fov * 0.5);
+		const nf = 1 / (near - far);
+
+		out[0] = f / aspect;
+		out[1] = 0;
+		out[2] = 0;
+		out[3] = 0;
+		out[4] = 0;
+		out[5] = f;
+		out[6] = 0;
+		out[7] = 0;
+		out[8] = 0;
+		out[9] = 0;
+		out[10] = (far + near) * nf;
+		out[11] = -1;
+		out[12] = 0;
+		out[13] = 0;
+		out[14] = 2 * far * near * nf;
+		out[15] = 0;
+		return out;
+	},
+
+	// Orthographic projection matrix (OpenGL/WebGL clip space).
+	ortho(out, left, right, bottom, top, near, far) {
+		const lr = 1 / (left - right);
+		const bt = 1 / (bottom - top);
+		const nf = 1 / (near - far);
+
+		out[0] = -2 * lr;
+		out[1] = 0;
+		out[2] = 0;
+		out[3] = 0;
+		out[4] = 0;
+		out[5] = -2 * bt;
+		out[6] = 0;
+		out[7] = 0;
+		out[8] = 0;
+		out[9] = 0;
+		out[10] = 2 * nf;
+		out[11] = 0;
+		out[12] = (left + right) * lr;
+		out[13] = (top + bottom) * bt;
+		out[14] = (far + near) * nf;
+		out[15] = 1;
+		return out;
+	},
+
+	// View matrix (right-handed): camera looks from eye to center.
+	// Produces a standard OpenGL lookAt in column-major format.
+	lookAt(out, eye, center, up) {
+		let x0, x1, x2, y0, y1, y2, z0, z1, z2, len;
+
+		const eyex = eye[0],
+			eyey = eye[1],
+			eyez = eye[2];
+		const upx = up[0],
+			upy = up[1],
+			upz = up[2];
+		const centerx = center[0],
+			centery = center[1],
+			centerz = center[2];
+
+		z0 = eyex - centerx;
+		z1 = eyey - centery;
+		z2 = eyez - centerz;
+		len = 1 / Math.hypot(z0, z1, z2);
+		z0 *= len;
+		z1 *= len;
+		z2 *= len;
+
+		x0 = upy * z2 - upz * z1;
+		x1 = upz * z0 - upx * z2;
+		x2 = upx * z1 - upy * z0;
+		len = Math.hypot(x0, x1, x2);
+		if (!len) {
+			x0 = 0;
+			x1 = 0;
+			x2 = 0;
+		} else {
+			len = 1 / len;
+			x0 *= len;
+			x1 *= len;
+			x2 *= len;
+		}
+
+		y0 = z1 * x2 - z2 * x1;
+		y1 = z2 * x0 - z0 * x2;
+		y2 = z0 * x1 - z1 * x0;
+		len = Math.hypot(y0, y1, y2);
+		if (!len) {
+			y0 = 0;
+			y1 = 0;
+			y2 = 0;
+		} else {
+			len = 1 / len;
+			y0 *= len;
+			y1 *= len;
+			y2 *= len;
+		}
+
+		out[0] = x0;
+		out[1] = y0;
+		out[2] = z0;
+		out[3] = 0;
+		out[4] = x1;
+		out[5] = y1;
+		out[6] = z1;
+		out[7] = 0;
+		out[8] = x2;
+		out[9] = y2;
+		out[10] = z2;
+		out[11] = 0;
+		out[12] = -(x0 * eyex + x1 * eyey + x2 * eyez);
+		out[13] = -(y0 * eyex + y1 * eyey + y2 * eyez);
+		out[14] = -(z0 * eyex + z1 * eyey + z2 * eyez);
+		out[15] = 1;
+
+		return out;
+	}
+};
+
+// Deterministic PRNG (Park–Miller / "minimal standard").
+// Used for temporal AO accumulation and soft-shadow jitter.
+// Determinism makes renders reproducible and avoids Math.random() variability across engines.
+let seed = 1;
+
+export function srand(s) {
+  seed = s | 0;
+}
+
+export function random() {
+  seed = (seed * 16807) % 2147483647;
+  return (seed - 1) / 2147483646;
+}
+
+// Jittered sun direction for soft shadows.
+// NOTE: Y component is clamped using a fixed SUN[1] to avoid "sun below ground"
+// when the camera goes overhead (artistic constraint, not physically correct).
+export function randomDirectionSun(out, sunDirW, amp, SUN) {
+	const j = amp * random();
+	out[0] = (-amp * 0.5) + sunDirW[0] + j;
+	out[1] = (-amp * 0.5) + SUN[1] + j;
+	out[2] = (-amp * 0.5) + sunDirW[2] + j;
+	
+	return out;
+}
+
+// Note: this file intentionally does not try to be a full math library.
+// It only contains the ops needed by the renderer, keeping code size and mental load low.
+//# sourceURL=__/lib/math.js
+</script>
+<script type="text/plain" data-module="__/lib/pointer.js">
+/**
+ * pointer.js
+ *
+ * Input abstraction for mouse / touch / wheel.
+ *
+ * Exposes per-frame "signals" consumed by controls.js:
+ * - dx/dy    : rotation delta in pixels
+ * - panX/panY: panning delta in pixels
+ * - dolly    : zoom delta (wheel or pinch distance)
+ *
+ * Design goals:
+ * - Keep app-level code independent from DOM event details
+ * - Provide stable per-frame deltas (update() called once per RAF)
+ * - Support touch pinch-zoom without accidental pan/rotate confusion
+ */
+
+let canvas;
+let el;
+let px = 0;
+let py = 0;
+let panMoved = 0;
+let onDown;
+let onMove;
+let onUp;
+let onWheel;
+let touchCount = 0;
+let resetAnchor = false;
+
+// two-finger pinch state
+let p0Id = -1, p1Id = -1;
+let p0x = 0, p0y = 0, p1x = 0, p1y = 0;
+let pinchActive = false;
+let pinchDist = 0;
+let pinchScale = 1.0;
+
+// 3-finger pan state
+let p2Id = -1;
+let p2x = 0, p2y = 0;
+let triActive = false;
+let triCx = 0, triCy = 0; // last centroid (screen space)
+
+// pointer = public API returned by createPointer()
+// It stores absolute position (x/y) and per-frame deltas (dx/dy/pan/dolly).
+const pointer = {
+	// live state from events
+	x: 0,
+	y: 0,
+	isDown: false,
+	isTouch: false,
+	buttons: 0,
+	wheel: 0,
+
+	// per-frame signals (pixels / wheel units)
+	dx: 0,
+	dy: 0,
+	panX: 0,
+	panY: 0,
+	dolly: 0,
+
+	update,
+	dispose,
+	isActive () {
+		return this.isDown || touchCount > 0 || this.wheel !== 0;
+	}
+};
+
+let onActivity = null;
+
+// Attach DOM listeners (pointer events + wheel).
+// wheel must be passive:false to prevent page scroll on trackpads / mice.
+export function createPointer(canvasObj, options = {}) {
+
+	canvas = canvasObj;
+	el = canvasObj.elem;
+	wheelScale = options.wheelScale ?? 0.5;
+	pinchScale = options.pinchScale ?? 1.0;
+	onActivity = options.onActivity ?? null;
+
+	onDown = (e) => down(e);
+	onMove = (e) => move(e);
+	onUp = (e) => up(e);
+	onWheel = (e) => wheel(e);
+
+	el.addEventListener("pointerdown", onDown, { passive: false });
+	el.addEventListener("pointermove", onMove, { passive: false });
+	el.addEventListener("pointerup", onUp, { passive: false });
+	el.addEventListener("pointercancel", onUp, { passive: false });
+	el.addEventListener("pointerleave", onUp, { passive: false });
+
+	// wheel must be passive:false to prevent page scroll
+	el.addEventListener("wheel", onWheel, { passive: false });
+
+	return pointer;
+}
+
+let wheelScale = 1.0;
+
+function down(e) {
+	pointer.isTouch = (e.pointerType === "touch");
+	onActivity?.();
+	move(e);
+	px = pointer.x;
+	py = pointer.y;
+
+	pointer.isDown = true;
+	pointer.buttons = e.buttons;
+
+	panMoved = 0;
+	el.setPointerCapture?.(e.pointerId);
+
+	if (e.pointerType === "touch") {
+		e.preventDefault();
+		el.setPointerCapture?.(e.pointerId);
+
+		// reset per-frame signals on new touch
+		pointer.dx = pointer.dy = 0;
+		pointer.panX = pointer.panY = 0;
+
+		if (p0Id < 0) {
+			p0Id = e.pointerId;
+			p0x = pointer.x; p0y = pointer.y;
+			touchCount = 1;
+
+			// anchor for 1-finger delta
+			pointer.x = p0x;
+			pointer.y = p0y;
+			px = p0x;
+			py = p0y;
+			resetAnchor = true;
+		} else if (p1Id < 0 && e.pointerId !== p0Id) {
+			p1Id = e.pointerId;
+			p1x = pointer.x; p1y = pointer.y;
+			touchCount = 2;
+
+			// init pinch
+			const dx = p1x - p0x;
+			const dy = p1y - p0y;
+			pinchDist = Math.hypot(dx, dy) || 1.0;
+			pinchActive = true;
+			resetAnchor = true;
+		} else if (p2Id < 0 && e.pointerId !== p0Id && e.pointerId !== p1Id) {
+			p2Id = e.pointerId;
+			p2x = pointer.x; p2y = pointer.y;
+			touchCount = 3;
+
+			// switch to 3-finger pan mode (avoid pinch ambiguity)
+			pinchActive = false;
+			triActive = true;
+
+			triCx = (p0x + p1x + p2x) / 3;
+			triCy = (p0y + p1y + p2y) / 3;
+
+			// NEW: force pointer position to centroid immediately
+			pointer.x = triCx;
+			pointer.y = triCy;
+
+			// anchor deltas on centroid
+			px = triCx;
+			py = triCy;
+			resetAnchor = true;
+		}
+		return;
+	}
+
+	if (pointer.buttons & 4) e.preventDefault();
+}
+
+function move(e) {
+	if (!canvas.rect) return;
+	const r = canvas.rect;
+	const dpr = canvas.dpr;
+
+	const x = (e.clientX - r.left) * dpr;
+	const y = (e.clientY - r.top) * dpr;
+
+	pointer.x = x;
+	pointer.y = y;
+
+	// Touch pinch tracking
+	if (e.pointerType === "touch") {
+		e.preventDefault();
+
+		if (e.pointerId === p0Id) { p0x = x; p0y = y; }
+		else if (e.pointerId === p1Id) { p1x = x; p1y = y; }
+		else if (e.pointerId === p2Id) { p2x = x; p2y = y; }
+		else return;
+
+		// keep pointer.x/y synced to primary finger ONLY when 1 finger
+		if (touchCount === 1) {
+			pointer.x = p0x;
+			pointer.y = p0y;
+		}
+
+		// when 3 fingers: track centroid as pointer position
+		if (touchCount === 3 && triActive) {
+			const cx = (p0x + p1x + p2x) / 3;
+			const cy = (p0y + p1y + p2y) / 3;
+			pointer.x = cx;
+			pointer.y = cy;
+		}
+
+	}
+	if (pointer.isDown || touchCount > 0) onActivity?.();
+}
+
+function up(e) {
+	onActivity?.();
+	pointer.isDown = false;
+	pointer.buttons = 0;
+	panMoved = 0;
+
+	// Touch: drop ids + pinch state
+	if (e.pointerType === "touch") {
+		e.preventDefault();
+		el.releasePointerCapture?.(e.pointerId);
+
+		if (e.pointerId === p1Id) { p1Id = -1; touchCount = 1; pinchActive = false; }
+		else if (e.pointerId === p0Id) {
+			// promote p1 -> p0 if needed
+			if (p1Id >= 0) {
+				p0Id = p1Id; p0x = p1x; p0y = p1y;
+				p1Id = -1;
+				touchCount = 1;
+			} else {
+				p0Id = -1;
+				touchCount = 0;
+			}
+			pinchActive = false;
+
+		} else if (e.pointerId === p2Id) {
+			p2Id = -1;
+			triActive = false;
+			// fall back to pinch if we still have two fingers
+			if (p0Id >= 0 && p1Id >= 0) {
+				touchCount = 2;
+				// re-init pinch distance
+				const dx = p1x - p0x;
+				const dy = p1y - p0y;
+				pinchDist = Math.hypot(dx, dy) || 1.0;
+				pinchActive = true;
+			} else if (p0Id >= 0) {
+				touchCount = 1;
+				pinchActive = false;
+			} else {
+				touchCount = 0;
+			}
+
+			if (touchCount < 3) triActive = false;
+			if (touchCount < 3) { p2Id = -1; }
+
+			// re-anchor
+			px = pointer.x;
+			py = pointer.y;
+			return;
+		}
+		if (touchCount === 0) pointer.isTouch = false;
+
+		// re-anchor deltas
+		px = pointer.x = p0x;
+		py = pointer.y = p0y;
+
+		return;
+	}
+
+	el.releasePointerCapture?.(e.pointerId);
+}
+
+function wheel(e) {
+	pointer.wheel += e.deltaY * wheelScale;
+	e.preventDefault();
+	onActivity?.();
+}
+
+// update() must be called once per frame (RAF).
+// It converts absolute positions into per-frame deltas and maps gestures:
+// - mouse: LMB rotate, RMB pan, wheel zoom
+// - touch: 1 finger rotate, 2 fingers pinch zoom (optional: 3 fingers pan)
+function update() {
+
+	this.dx = this.dy = 0;
+	this.panX = this.panY = 0;
+	this.dolly = 0;
+
+	// fresh deltas this frame
+	const ddx = this.x - px;
+	const ddy = this.y - py;
+
+	if (resetAnchor) {
+		// drop the first delta after a gesture mode change
+		px = this.x;
+		py = this.y;
+		resetAnchor = false;
+		return;
+	}
+
+	px = this.x;
+	py = this.y;
+
+	// Touch gesture mapping:
+	// - 1 finger: rotate
+	// - 2 fingers: pinch-to-zoom (dolly)
+	// - 3 fingers: pan (centroid delta) to avoid conflicts with pinch
+
+	if (touchCount > 0) {
+		// reset signals each frame
+		this.dx = this.dy = 0;
+		this.panX = this.panY = 0;
+
+		if (touchCount === 1) {
+			// rotate from primary finger delta
+			this.dx = ddx;
+			this.dy = ddy;
+		} else if (touchCount === 2 && pinchActive) {
+			// pinch-only: convert distance delta to dolly
+			const dx = p1x - p0x;
+			const dy = p1y - p0y;
+			const d = Math.hypot(dx, dy) || 1.0;
+			const dd = d - pinchDist;
+			pinchDist = d;
+			this.dolly += (-dd) * pinchScale;
+		} else if (touchCount === 3 && triActive) {
+			// 3-finger pan: use centroid delta (no pinch)
+			this.panX = ddx;
+			this.panY = ddy;
+		}
+
+		// apply wheel too (trackpad etc.)
+		if (this.wheel !== 0) {
+			this.dolly += this.wheel;
+			this.wheel = 0;
+		}
+
+		return;
+	}
+
+
+	if (this.isDown) {
+		const b = this.buttons;
+
+		// left only -> rotate
+		if (b === 1) {
+			this.dx = ddx;
+			this.dy = ddy;
+		}
+		// right pan buttons
+		else if (b === 2) {
+			this.panX = ddx;
+			this.panY = ddy;
+
+			// Track movement to decide context menu suppression (RMB only)
+			if (b & 2) {
+				panMoved += Math.abs(ddx) + Math.abs(ddy);
+				if (panMoved > 6) {
+					document.addEventListener('contextmenu', e => e.preventDefault(), {
+						once: true
+					});
+				}
+			}
+		}
+	}
+
+	if (this.wheel !== 0) {
+		this.dolly += this.wheel;
+		this.wheel = 0;
+	}
+
+}
+
+function dispose() {
+	el.removeEventListener("pointerdown", onDown);
+	el.removeEventListener("pointermove", onMove);
+	el.removeEventListener("pointerup", onUp);
+	el.removeEventListener("pointercancel", onUp);
+	el.removeEventListener("pointerleave", onUp);
+	el.removeEventListener("wheel", onWheel);
+}
+//# sourceURL=__/lib/pointer.js
+</script>
+<script type="text/plain" data-module="__/lib/struct.js">
+export function makeStructArray(count, stride, Type = Float32Array) {
+	const bytesPerElem = Type.BYTES_PER_ELEMENT;
+	const buffer = new ArrayBuffer(count * stride * bytesPerElem);
+	const array = new Array(count);
+
+	for (let id = 0; id < count; id++) {
+		const byteOffset = id * stride * bytesPerElem;
+		array[id] = new Type(buffer, byteOffset, stride);
+	}
+
+	return array;
+}
+
+export function makeStructs(defs) {
+	const out = {};
+
+	for (const name in defs) {
+		const { count, stride, Type } = defs[name];
+		const array = makeStructArray(count, stride, Type);
+		out[name] = array;
+	}
+
+	return out;
+}
+//# sourceURL=__/lib/struct.js
+</script>
+<script type="text/plain" data-module="__/render.js">
+/**
+ * GPU runtime / renderer (WebGL2).
+ *
+ * High-level flow:
+ * 1) Upload per-bucket meshes produced by geometry.js (CPU build).
+ * 2) Compile shader programs (depth / ao / scene / bg).
+ * 3) Allocate render targets:
+ *    - depthMap: light-space depth (used for visibility / soft shadow)
+ *    - per-bucket aoMap: R16F atlas accumulated over frames (temporal average)
+ *
+ * Frame pipeline:
+ * - Update pointer -> controls -> orbit camera matrices
+ * - Temporal AO step (until aoSamples cap):
+ *    Pass A: depth from light POV into depthMap
+ *    Pass B: accumulate visibility term into each bucket's aoMap
+ * - Final draw:
+ *    Pass C: background (FS quad)
+ *    Pass D: scene shading sampling bucket aoMap (with safe inset + line overlay + fog/grain)
+ */
+
+import { Vec2, Vec3, createScratch, randomDirectionSun } from "__/lib/math.js";
+import { GL } from "__/lib/GL2Lib.js";
+import { createOrbitCamera, createOrthoLightTight } from "__/lib/camera.js";
+import { createCanvas } from "__/lib/canvas.js";
+import { createPointer } from "__/lib/pointer.js";
+import { createControls } from "__/lib/controls.js";
+
+import { chrono } from "__/lib/chrono.js";
+
+export function startRender({ setup, cfdg, built, SH }) {
+
+	// -------- setup constants --------
+	// Global rendering parameters:
+	// - SUN_* : lighting direction & temporal jitter (soft shadow)
+	// - postproc : shared post-processing uniforms (fog, grain, vignette, etc.)
+
+	const { SUN_JITTER, SUN_DIR, postproc } = setup;
+
+	const SUN = Vec3.createFrom(SUN_DIR);
+	Vec3.normalize(SUN, SUN);
+
+	// Scratch vectors (reused every frame, zero allocations)
+	// v2: resolution helpers
+	// v3: light and sun directions in world space
+
+	const S = createScratch();
+	const v2 = S.addV2s("res", "invRes");
+	const v3 = S.addV3s("dir", "sunDirW");
+	const dir = v3.dir;
+	const sunDirW = v3.sunDirW;
+
+	const shader = new Object(null);
+
+	let aoSamples = 0;
+	let aoActive = true;
+	let running = false;
+	let frm = 0;
+
+	// ------- canvas & pointer --------
+	const canvas = createCanvas("#canvas", {
+		dprMax: 2,
+	});
+
+	const pointer = createPointer(canvas, {
+		...setup.POINTER,
+		onActivity: () => requestRender()
+	});
+
+	// -------- GL context --------
+	const gl = GL.init(canvas, {
+		antialias: true,
+		depth: true
+	});
+
+	// extensions
+	GL.ext.get("EXT_color_buffer_float", true);
+	const hasLinearFloat = !!GL.ext.get("OES_texture_float_linear");
+	const AOfilter = (setup.AO_TEX_FILTER_DEBUG === 0 && hasLinearFloat) ? gl.LINEAR : gl.NEAREST;
+
+	const bounds = built.bounds;
+	const buckets = built.buckets;
+
+	// Upload all CFDG-generated bucket meshes to GPU.
+	// Each bucket owns its geometry + a dedicated AO atlas.
+
+	chrono.module("render.js").start("loadGPU");
+	for (const b of buckets) {
+
+		const m = GL.createMesh();
+
+		// Vertex layout is tightly packed and matches shader expectations.
+		// All attributes are static (no per-frame buffer updates).
+		b.loadGPU(m, [
+			{ name: "aPos", buffer: "bPos", size: 3, type: gl.FLOAT },
+			{ name: "aNor", buffer: "bNor", size: 3, type: gl.FLOAT },
+			{ name: "aCol", buffer: "bCol", size: 3, type: gl.FLOAT },
+			{ name: "aUv", buffer: "bUv", size: 2, type: gl.FLOAT },
+			{ name: "aUvOff", buffer: "bUvo", size: 2, type: gl.FLOAT },
+			{ name: "aUvRect", buffer: "bUvr", size: 4, type: gl.FLOAT },
+		]);
+
+		m.setVertexCount(b.vCount);
+		b.mesh = m;
+
+	}
+	chrono.stop();
+
+	// -------- compile programs from SH --------
+	chrono.start("compileShaders");
+	shader.depthP = GL.createProgram(SH.depthVS, SH.depthFS, "depth");
+	shader.aoP = GL.createProgram(SH.aoVS, SH.aoFS, "ao");
+	shader.sceneP = GL.createProgram(SH.sceneVS, SH.sceneFS, "scene");
+	shader.bgP = GL.createProgram(SH.bgVS, SH.bgFS, "bg");
+	chrono.stop();
+
+	// ------- on resize callback ------
+	canvas.setOnResize((w, h) => {
+		Vec2.set(v2.res, w, h);
+		Vec2.set(v2.invRes, 1 / w, 1 / h);
+		shader.bgP.u.uResolution = v2.res;
+		shader.bgP.u.uInvRes = v2.invRes;
+		shader.sceneP.u.uResolution = v2.res;
+		requestRender();
+	}, true);
+
+	// -------- render targets --------
+	// - depthMap: light-space depth buffer (soft shadow visibility)
+	// - b.aoMap : per-bucket R16F AO atlas accumulated over time
+	const depthMap = GL.createTarget2DDepthRB(
+		2048, 2048, [
+		{ internalFormat: gl.R32F, format: gl.RED, type: gl.FLOAT },
+		{ internalFormat: gl.R16F, format: gl.RED, type: gl.HALF_FLOAT } // fallback
+	], gl.NEAREST
+	);
+
+	for (const b of buckets) {
+		// AO atlas resolution scales with bucket size and texel density.
+		// Filtering is LINEAR when supported, NEAREST for debug or fallback.
+		const res = b.size * b.texelsPerSide;
+		b.aoMap = GL.createTarget2D(
+			res, res, [
+			{ internalFormat: gl.R32F, format: gl.RED, type: gl.FLOAT },
+			{ internalFormat: gl.R16F, format: gl.RED, type: gl.HALF_FLOAT } // fallback
+		], AOfilter
+		);
+	}
+
+	// -------- cameras & controls --------
+	const orthoLight = createOrthoLightTight(depthMap.w);
+	const cam = createOrbitCamera(setup.CAMERA);
+	const cr = cam.radius;
+	const cm = cam.maxRadius - cr;
+	cam.radius = built.bounds.radius * 0.75 + cr;
+	cam.maxRadius = cam.radius + cm;
+	cam.yawDeg = Math.random() * 360;
+	cam.updateClipFromBounds(bounds);
+	const controls = createControls(pointer, cam, canvas, setup.CONTROLS);
+
+	// -------- reset AO --------
+	// Clear all AO atlases and reset temporal accumulation.
+	// Called on startup and whenever the camera moves significantly.
+	function resetAOAll(buckets) {
+		GL.state.setBlend("off");
+		GL.state.setCull(false);
+		GL.state.setDepthTest(false);
+		for (const b of buckets) {
+			b.aoMap.bind();
+			GL.clearColor(0, 0, 0, 1);
+			b.aoMap.unbind();
+		}
+		aoSamples = 0;
+	}
+	resetAOAll(buckets);
+
+	// -------- static uniforms --------
+	shader.aoP.u.uDepth = 0;
+	shader.sceneP.uniforms(postproc);
+	shader.bgP.uniforms(postproc);
+
+	function requestRender() {
+		if (!running) {
+			running = true;
+			requestAnimationFrame(loop);
+		}
+	}
+
+	function loop(t) {
+		const keepGoing = frame();
+		if (keepGoing) requestAnimationFrame(loop);
+		else running = false;
+	}
+
+	/**
+	 * Main render loop (requestAnimationFrame-driven).
+	 *
+	 * The loop is event-driven:
+	 * - Runs continuously while AO is accumulating
+	 * - Stops automatically once AO converges and the camera is idle
+	 *
+	 * Rendering passes per frame:
+	 * 1) Temporal AO step (optional, until sample cap is reached):
+	 *    - Light-space depth pass
+	 *    - AO accumulation into per-bucket atlases
+	 * 2) Final render:
+	 *    - Background full-screen quad
+	 *    - Scene shading using precomputed AO
+	 */
+
+	////////////////////// RAF /////////////////////////
+
+	const AABBPad = {
+		padTexels: 2,
+		snapTexels: true,
+	};
+
+	function frame() {
+		// Frame counter used for temporal effects (grain, jitter, etc.)
+		frm = (frm + 1) >>> 0;
+
+		pointer.update();
+		const active = controls.update(0.95);
+
+		// Camera activity restarts the temporal accumulation.
+		// We don't reproject history; we simply restart accumulation on interaction.
+		// This produces a stable, pleasant transition: the new lighting solution
+		// converges over time while the old one is blended out.
+		if (active) {
+			aoSamples = 0;
+			cam.updateClipFromBounds(bounds);
+		}
+
+		const VP = cam.frame(canvas.width / canvas.height);
+		const invVP = cam.invVP();
+
+		// ---- temporal AO ----
+		if (aoSamples < 1000) {
+			aoActive = true;
+			{
+				const s = controls.rotSpeed();
+				const base = 0.002;
+				const maxA = 0.05;
+				shader.aoP.u.uAOAlpha = base + (maxA - base) * s;
+			}
+			// soft shadow
+			Vec3.fromViewFixed(sunDirW, cam.invV(), SUN);
+
+			// Compute world-space sun direction from camera orientation.
+			// IMPORTANT:
+			// We intentionally keep the sun hemisphere fixed (Y-up bias) when the camera
+			// goes above the scene. This avoids flipping the light below the horizon,
+			// which would plunge the entire structure into shadow.
+			// The jitter is applied only tangentially to keep temporal soft shadows
+			// without allowing the sun to go underground.
+
+			randomDirectionSun(dir, sunDirW, SUN_JITTER, SUN);
+			orthoLight.update(bounds, built.AABB, dir, AABBPad);
+
+			// pass 1: depth
+			depthMap.bind();
+			GL.beginDepthPass(true);
+			shader.depthP.u.uLightMVP = orthoLight.VP;
+			for (const b of buckets) shader.depthP.draw(b.mesh);
+			depthMap.unbind();
+
+			// pass 2: AO accumulate per bucket
+			GL.state.setDepthTest(false);
+			GL.state.setCull(false);
+			GL.state.setBlend("alpha");
+
+			depthMap.bindColor(0);
+
+			for (const b of buckets) {
+				b.aoMap.bind();
+				shader.aoP.u.uLightMVP = orthoLight.VP;
+				shader.aoP.u.uLightDirWS = dir;
+				shader.aoP.draw(b.mesh);
+				b.aoMap.unbind();
+			}
+
+			aoSamples++;
+			GL.state.setBlend("off");
+		} else {
+			aoActive = false;
+		}
+
+		// ---- pass 3: scene ----
+		GL.bindFBO(null, canvas.width, canvas.height);
+		shader.bgP.u.uInvVP = invVP;
+		shader.bgP.u.uCamEye = cam.eye;
+		shader.bgP.u.uFrame = frm;
+
+
+		shader.bgP.drawFS(gl.X.FS_BG, gl.X.FSF_CLEAR_DEPTH_AFTER);
+
+		shader.sceneP.u.uVP = VP;
+		shader.sceneP.u.uCamEye = cam.eye;
+
+		for (const b of buckets) {
+			const tps = b.texelsPerSide;
+			const insetTexels = (tps <= 1) ? 0.0 : 1.0;
+			shader.sceneP.u.uAOInset = insetTexels / tps;
+			shader.sceneP.tex("uAO", b.aoMap.colorTex, 0);
+			shader.sceneP.draw(b.mesh, gl.TRIANGLES, 0, null, gl.X.MESH_SOLID);
+		}
+
+		return active || aoActive;
+	}
+
+	if (setup.DEBUG) {
+
+		// console log some statistics
+		console.group("---- Where The Shadows Wait ----");
+		console.log("Seed:", cfdg.seed);
+		let table;
+		if (setup.DEBUG) {
+			const {
+				boxCount,
+				keepCount,
+				rulesExecuted,
+				emitCount,
+				boxesCull
+			} = cfdg.stats;
+
+			console.log("Rules executed:", rulesExecuted);
+			console.log("Emitted Boxes:", emitCount);
+
+			console.group("---- CULL BOXES ----");
+			table = [
+				{
+					cull: "Streaming",
+					count: emitCount,
+					killed: boxesCull.killedStream,
+					remaining: boxCount
+				},
+				{
+					cull: "Post",
+					count: boxCount,
+					killed: boxesCull.KilledPost,
+					remaining: keepCount
+				},
+			];
+			console.table(table);
+			console.groupEnd();
+
+			console.group("---- CULL FACES ----");
+			table = [
+				{
+					cull: "Coplanar",
+					count: built.stats.CoplanarFacesCull.maxFaces,
+					killed: built.stats.CoplanarFacesCull.killedFaces,
+					remaining: built.stats.CoplanarFacesCull.maxFaces - built.stats.CoplanarFacesCull.killedFaces
+				},
+				{
+					cull: "Contained",
+					count: built.stats.CoplanarFacesCull.maxFaces - built.stats.CoplanarFacesCull.killedFaces,
+					killed: built.stats.InsideFacesCull.killedFaces,
+					remaining: built.stats.InsideFacesCull.survivorQuads
+				},
+
+			];
+			console.table(table);
+			console.groupEnd();
+
+			console.group("---- BUCKET DISTRIBUTION ----");
+			console.table(built.buckets, ["name", "quadCount", "size", "texelsPerSide", "atlasRes", "vCount"]);
+			console.groupEnd();
+		}
+		console.groupEnd();
+
+		console.group("---- TIMELINE ----");
+		console.table(chrono.timeline());
+		console.groupEnd();
+	}
+
+	// kick first frame
+	requestRender();
+
+	// optional: return a small api
+	return { requestRender, resetAO: () => { resetAOAll(buckets); requestRender(); } };
+}
+//# sourceURL=__/render.js
+</script>
+<script type="text/plain" data-module="__/rules.js">
+/**
+ * CFDG-inspired design grammar
+ * -----------------------------
+ *
+ * This file defines a set of procedural rules used to generate the scene
+ * using a Context-Free Design Grammar (CFDG) approach.
+ *
+ * A CFDG is a rule-based system where shapes are recursively replaced by
+ * other shapes, each carrying a local state (transform, size, color, depth).
+ * Complex structures emerge from very simple rules, without explicit geometry.
+ *
+ * This implementation is inspired by:
+ * - Context Free Art (CFDG), created by Chris Coyne
+ *   https://www.contextfreeart.org/
+ *
+ * - Structure Synth / EisenScript by Mikael Hvidtfeldt Christensen
+ *   https://structuresynth.sourceforge.net/
+ *
+ * This is NOT a full CFDG or EisenScript implementation.
+ * Only the minimal concepts required for this project are implemented:
+ * - weighted rules
+ * - recursive rule expansion
+ * - local transforms (position, rotation, scale)
+ * - depth / size termination criteria
+ *
+ * The grammar is evaluated on the CPU to generate a list of primitive shapes
+ * (cubes, pyramids), which are later converted into GPU-ready geometry.
+ *
+ * Author: Gerard Ferrandez (ge1doot)
+ */
+
+import {
+	CUBE,
+	PYRAMID,
+	rule,
+	random,
+	randpos,
+	randint,
+	get,
+
+	X, Y, Z, S, RS,
+	RX, RY, RZ,
+	HUE, SAT, L, B,
+	M1, M2, M3
+} from "__/lib/CFDG.js";
+
+export const cfdgRules = {
+	setup: {
+		start: "start",
+		transform: [S, 4, 4, 4],
+		globalDepth: true, // use global depth instead of rules depth
+		maxDepth: 14,
+		minSize: 0,
+		minComplexity: 0,
+		worldSize: 20,
+		maxBoxes: 24000,
+		seed: -1 // random 8676//
+	},
+
+	start(s) {
+		rule.R1(s, [RX, 90, M1, random() > 0.5 ? -0.25 : 0.0]);
+	},
+
+	R1: [
+		1, s => {
+			if (get.SIZE(s) < 0.1) return;
+			rule.R1(s, [
+				X, -0.5,
+				Y, 0.5,
+				S, 0.5, 0.5, 0.501,
+				RZ, 180
+			]);
+			rule.R1(s, [
+				X, 0.5,
+				Y, -0.5,
+				S, 0.5, 0.5, 0.502,
+				RZ, 0
+			]);
+			rule.R1(s, [
+				X, -0.5,
+				Y, -0.5,
+				S, 0.5, 0.5, 0.503,
+				RZ, 90
+			]);
+			if (get.DEPTH(s) <= 3) {
+				s[13] = 0;
+				const r = 0.64 * (get.SIZEX(s) / get.SIZEZ(s));
+				PYRAMID(s, [
+					X, 0.75, 
+					Y, 0.75, 
+					Z, -0.5 * r, 
+					RX, -90, 
+					S, 1, 1 * r, 1, 
+					HUE, 25,
+					SAT, 0.75, 
+					L, 1.5
+				]);
+			}
+			},
+		1, s => {
+			if (get.SIZE(s) < 0.1) return;
+			rule.R1(s, [
+				Z, 0,
+				S, 1.5, 1.5, 0.5,
+				RZ, 90
+			]);
+			rule.R1(s, [
+				Z, -0.075,
+				S, 1, 1, 2.5,
+				RZ, 0
+			]);
+			rule.block(s);
+		}
+	],
+	block: [
+		2, s => {
+			const off = get.M1(s);
+			const sc = random() * 0.01;
+			CUBE(s, [
+				X, off,
+				Y, off,
+				S, 0.4 + sc, 0.4 + sc, 0.08
+			]);
+		},
+		1, s => {
+			if (get.SIZEZ(s) < get.SIZEX(s)) {
+				rule.ring(s, [ 
+					X, -0.25, 
+					Y, -0.25, 
+					Z, -0.051, 
+					S, 0.75, 0.75, 0.25789, 
+					L, 0.5 
+				]);
+			} else {
+				rule.rad(S, [SAT, 0.75, HUE, 30 ])
+			}
+		}
+	],
+	rad(s) {
+		CUBE(s, [
+			X, -0.25,
+			Y, -0.25,
+			Z, 0,
+			S, 0.48, 0.48, 0.006,
+		]);
+		CUBE(s, [
+			X, -0.25,
+			Y, -0.25,
+			Z, -0.01,
+			S, 0.48, 0.48, 0.006,
+		]);
+		CUBE(s, [
+			X, -0.25,
+			Y, -0.25,
+			Z, -0.02,
+			S, 0.48, 0.48, 0.006,
+		]);
+		CUBE(s, [
+			X, -0.25,
+			Y, -0.25,
+			Z, -0.03,
+			S, 0.48, 0.48, 0.006,
+		]);
+		CUBE(s, [
+			X, -0.25,
+			Y, -0.25,
+			Z, -0.04,
+			S, 0.48, 0.48, 0.006,
+		]);
+		CUBE(s, [
+			X, -0.25,
+			Y, -0.25,
+			Z, -0.05,
+			S, 0.48, 0.48, 0.006,
+		]);
+	},
+	ring(s) {
+		CUBE(s, [ X, -0.5, Z, -0, S, 0.05, 1, 1 ]);
+		CUBE(s, [ X, 0.5, Z, -0, S, 0.05, 1, 1 ]);
+		CUBE(s, [ Y, -0.475, Z, -0, S, 0.95, 0.05, 1 ]);
+		CUBE(s, [ Y, 0.475, Z, -0, S, 0.95, 0.05, 1 ]);
+	},
+
+};
+//# sourceURL=__/rules.js
+</script>
+<script type="text/plain" data-module="__/setup.js">
+// DEBUG
+export const DEBUG = true;
+
+// AO sampling
+export const AO_TEX_FILTER_DEBUG = 0;  // 1=NEAREST, 0=LINEAR
+export const SUN_DIR = [-1, 0.5, 1];
+export const SUN_JITTER = 0.35; // soft shadow
+
+export const BUCKET_SPEC = [
+	{ name: "XL", atlasRes: 4096, pct: 1 },  // 1%
+	{ name: "L", atlasRes: 4096, pct: 5 },   // 5%
+	{ name: "M", atlasRes: 2048, pct: 10 },  // 10%
+	{ name: "S", atlasRes: 1024, pct: 20 },   // 20%
+	{ name: "XS", atlasRes: 512, pct: 0, forceTexelsPerSide: 1 } // remainder
+];
+
+// Orbit Camera (geometry / constraints)
+export const CAMERA = {
+	fovDeg: 90,
+	radius: 0,
+	yawDeg: 45,
+	pitchDeg: 20,
+	stopPitch: [5, 83],
+	maxRadius: 5,
+	groundY: -0.2,
+	minEyeY: 0.6,     // set null to disable ground constraint
+	stopPan: [5, 5],
+};
+
+// Pointer (device -> raw signals)
+export const POINTER = {
+	wheelScale: 0.5,
+	pinchScale: 0.25,
+};
+
+// Controls (camera motion "feel")
+export const CONTROLS = {
+	damp: 0.90,
+	eps: 1e-3,
+
+	panScale: 0.15,
+	dollySpeed: 0.0005,
+
+	// touch profile
+	sense: {
+		rotTouchGain: 0.60,
+		panTouchGain: 0.55,
+		dolTouchGain: 2.50,
+
+		rotMouseGain: 0.5,
+		panMouseGain: 0.25,
+		dolMouseGain: 1.00,
+	}
+};
+
+// scene parameters.
+// Applied in the final scene pass (color grading, fog, grain, vignette).
+
+export const postproc = {
+
+	// ------- 3D lines -------
+
+	// Screen-space line thickness for object borders (anti-aliased)
+	uLinePx: 0.25, // px
+
+	// Opacity of the edge/border overlay
+	// 0 = disabled, 1 = fully opaque
+	uLineAlpha: 0.25,
+
+	// ------ fog -------
+	// Exponential fog density
+	// Higher values reduce scene depth visibility
+	uFogDensity: 0.08,
+
+	// Fog falloff power
+	// >1 increases fog compression near the camera
+	uFogPower: 4.0,
+
+	// Background / fog color (linear RGB, 0..1)
+	// Tuned for warm, backlit atmosphere
+	uBkgColor: [1, 0.625, 0.25],
+
+	// ----- sky grain -----
+	// Film grain intensity applied to background / screen space
+	uFilmGrain: 0.2,
+
+	// ------ 3D cubes texture ------
+
+	// World-space grain frequency
+	// Higher = finer grain in the 3D scene
+	uGrainScale: 300,
+
+	// Amplitude of world-space grain modulation
+	// Controls how much AO and color are perturbed
+	uGrainAmp: 0.35,
+
+	// ------- vignette ------- 
+	// Higher values increase central light concentration
+	// (brighter center, relatively darker periphery)
+	uVignetteIntensity: 100,
+
+	// Vignette curve exponent
+	// Higher values extend darkening further toward the image center
+	uVignetteExtend: 0.2,
+
+};
+
+
+//# sourceURL=__/setup.js
+</script>
+<script type="text/plain" data-module="__/shaders.js">
+const fog = /*glsl*/`
+// Exponential fog curve helper (returns 0..1).
+float fogFactorExp(float dist, float density, float power) {
+  float d = max(dist * density, 0.0);
+  float f = 1.0 - exp(-pow(d, power));
+  return clamp(f, 0.0, 1.0);
+}
+`;
+
+const noise = /*glsl*/`
+// Small integer hashes + utility noise used for grain.
+uint hash1(uint x){
+  x ^= x >> 16;
+  x *= 0x7feb352du;
+  x ^= x >> 15;
+  x *= 0x846ca68bu;
+  x ^= x >> 16;
+  return x;
+}
+
+uint hash2(uvec2 v){
+  return hash1(v.x ^ hash1(v.y));
+}
+
+// 1->3 hash for cheap "cell noise" in world space
+float hash13(vec3 p){
+  p = fract(p * 0.1031);
+  p += dot(p, p.yzx + 33.33);
+  return fract((p.x + p.y) * p.z);
+}
+
+// World-space grain (cell-based): stable across frames, for 3D surface grain.
+float grainWS(vec3 wp, float s){
+  vec3 cell = floor(wp * s);
+  float g0 = hash13(cell);
+  float g1 = hash13(cell * 2.0 + 17.0);
+  return (g0 * 0.7 + g1 * 0.3) - 0.5;
+}
+
+float rnd(uvec2 p){
+  return float(hash1(hash2(p))) / 4294967295.0;
+}
+
+float rndFrame(uvec2 p, uint frame){
+  // Frame-dependent xor to animate noise without storing RNG state
+  p ^= uvec2(frame * 1664525u, frame * 1013904223u);
+  return rnd(p);
+}
+
+// Screen-space RGB grain (animated by frame).
+vec3 filmGrainRGB(vec2 fragCoord, uint frame){
+  uvec2 p = uvec2(fragCoord);
+  float r = rndFrame(p ^ uvec2( 1u,  7u), frame);
+  float g = rndFrame(p ^ uvec2(17u, 23u), frame);
+  float b = rndFrame(p ^ uvec2(59u, 61u), frame);
+  return vec3(r,g,b) - 0.5;
+}
+`;
+
+const vignette = /*glsl*/`
+// Simple vignette: returns multiplicative factor (roughly 0..1).
+float vignette(vec2 res, float intensity, float extend) {
+  vec2 uv = gl_FragCoord.xy / res.xy;
+  uv *= 1.0 - uv.yx;
+  float vig = uv.x * uv.y * intensity;
+  return pow(vig, extend);
+}
+`;
+
+
+// --------------------------------------------------------------------
+
+export const sceneVS = /*glsl*/`
+#version 300 es
+precision highp float;
+
+/*
+ * Scene pass (main render)
+ *
+ * Inputs are already in WORLD space:
+ * - aPos / aNor are baked on CPU (vertexArrays.js)
+ * - aUv is the AO atlas UV (inset) used for sampling AO safely
+ * - aUvOff / aUvRect are optional helpers (debug / rect reconstruction)
+ *
+ * uVP = Projection * View (camera)
+ */
+
+uniform mat4 uVP;
+
+in vec3 aPos;
+in vec2 aUv;
+in vec2 aUvOff;
+in vec4 aUvRect;
+in vec3 aCol;
+
+out vec2 vUv;
+out vec2 vUvOff;
+flat out vec4 vUvRect;
+out vec3 vCol;
+out vec3 vWP;
+
+void main(){
+  vWP = aPos;
+  vUv = aUv;
+  vUvOff = aUvOff;
+  vUvRect = aUvRect;
+  vCol = aCol;
+
+  gl_Position = uVP * vec4(aPos, 1.0);
+}
+`;
+
+// --------------------------------------------------------------------
+
+export const sceneFS = /*glsl*/`
+#version 300 es
+precision highp float;
+
+/*
+ * Scene shading pass
+ * - vUv     : inset-safe AO atlas UVs (center sampling)
+ * - vUvOff  : raw per-vertex UVs inside the cell (used to draw edge "liseré")
+ * - vUvRect : raw cell rect [s0,t0,s1,t1] (no inset), flat because constant per quad
+ *
+ * Notes:
+ * - uLinePx is in *screen pixels* (because we normalize by fwidth()).
+ * - AO is sampled with an extra inset (uAOInset) to avoid bleeding across atlas cells.
+ */
+
+uniform sampler2D uAO;
+
+uniform vec3  uBkgColor;
+uniform vec3  uCamEye;
+uniform float uFogDensity;
+uniform float uFogPower;
+uniform vec2  uResolution;
+
+uniform float uVignetteIntensity;
+uniform float uVignetteExtend;
+
+uniform float uGrainScale;
+uniform float uGrainAmp;
+
+uniform float uAOInset;      // inset in UV rect fraction (0..)
+uniform float uLinePx;       // edge thickness in screen pixels
+uniform float uLineAlpha;    // edge strength
+
+in vec2 vUv;
+in vec2 vUvOff;
+flat in vec4 vUvRect;
+in vec3 vCol;
+in vec3 vWP;
+
+out vec4 o;
+
+${noise}
+${fog}
+${vignette}
+
+void main() {
+
+  // --- rect + local UV in [0..1] (safe against degenerate rect) ---
+  vec2 rectSize = max(vUvRect.zw - vUvRect.xy, vec2(1e-6));
+  vec2 uvLocal  = (vUvOff - vUvRect.xy) / rectSize;
+
+  // --- edge mask in pixel space (anti-aliased) ---
+  float dx = min(uvLocal.x, 1.0 - uvLocal.x);
+  float dy = min(uvLocal.y, 1.0 - uvLocal.y);
+
+  float pxX = max(fwidth(uvLocal.x), 1e-6);
+  float pxY = max(fwidth(uvLocal.y), 1e-6);
+
+  float edgePx = min(dx / pxX, dy / pxY);     // distance to edge in *pixels*
+  float line = 1.0 - smoothstep(uLinePx, uLinePx + 1.0, edgePx);
+
+  // --- AO sample (safe inset to avoid atlas bleeding) ---
+  vec2 inset = uAOInset * rectSize;
+  inset = min(inset, rectSize * 0.49); // never cross the rect center
+  vec2 uvSafe = clamp(vUv, vUvRect.xy + inset, vUvRect.zw - inset);
+
+  float ao = texture(uAO, uvSafe).r;
+
+  // --- world-space grain modulation (stable "material" feel) ---
+  float g = grainWS(vWP, uGrainScale);
+  ao *= (1.0 + g * uGrainAmp);
+  ao = clamp(ao, 0.0, 1.0);
+
+  // --- vignette + fog ---
+  float vig = vignette(uResolution, uVignetteIntensity, uVignetteExtend);
+
+  vec3 colObj = vCol * ao;
+
+  float dist = length(vWP - uCamEye);
+  float fFog = fogFactorExp(dist, uFogDensity, uFogPower);
+
+  vec3 col = vig * mix(colObj, uBkgColor, fFog);
+
+  // --- apply edge borders (fade with fog, boosted by vignette center) ---
+  float a = line * uLineAlpha;
+  a *= (1.0 - fFog);
+  a *= sqrt(vig);
+
+  col *= (1.0 - a);
+  o = vec4(col, 1.0);
+}
+`;
+
+// --------------------------------------------------------------------
+
+export const bgVS = /*glsl*/`
+#version 300 es
+precision highp float;
+
+/*
+ * Fullscreen background triangle (no VBO).
+ * Uses gl_VertexID trick to cover the screen with 3 vertices.
+ */
+
+out vec2 vUv;
+
+void main(){
+  vec2 p = vec2(
+    (gl_VertexID == 1) ? 3.0 : -1.0,
+    (gl_VertexID == 2) ? 3.0 : -1.0
+  );
+  vUv = 0.5 * (p + 1.0);
+  gl_Position = vec4(p, 0.0, 1.0);
+}
+`;
+
+// --------------------------------------------------------------------
+
+export const bgFS = /*glsl*/`
+#version 300 es
+precision highp float;
+
+/*
+ * Background pass
+ * Flat color + film grain + vignette (no scene depth here).
+ */
+
+in vec2 vUv;
+out vec4 o;
+
+uniform vec3  uBkgColor;
+uniform float uFogDensity;
+uniform float uFogPower;
+uniform float uFilmGrain;
+uniform uint  uFrame;
+uniform vec2  uResolution;
+uniform float uVignetteIntensity;
+uniform float uVignetteExtend;
+uniform mat4  uInvVP;
+uniform vec3  uCamEye;
+
+${noise}
+${fog}
+${vignette}
+
+vec3 rayDirFromUV(vec2 uv){
+	vec2 ndc = uv * 2.0 - 1.0;
+	vec4 pN = vec4(ndc, -1.0, 1.0);
+	vec4 pF = vec4(ndc,  1.0, 1.0);
+	vec4 wN = uInvVP * pN; wN /= wN.w;
+	vec4 wF = uInvVP * pF; wF /= wF.w;
+	return normalize(wF.xyz - wN.xyz);
+}
+
+bool rayPlaneY(vec3 ro, vec3 rd, float yGround, out float t){
+  float denom = rd.y;
+  if (abs(denom) < 1e-6) return false;
+  t = (yGround - ro.y) / denom;
+  return t > 0.0;
+}
+
+float bgDistance(vec3 ro, vec3 rd, float groundY) {
+  // distance to ground plane if looking downward and it intersects
+  if (rd.y < -1e-6) {
+    float t = (groundY - ro.y) / rd.y;
+    if (t > 0.0) return t;
+  }
+  return 1e6;
+}
+
+void main(){
+
+  vec2 uv = vUv;
+
+  vec3 ro = uCamEye;
+  vec3 rd = rayDirFromUV(uv);
+
+  // --- base bg colors (no fog yet) ---
+  vec3 sky    = uBkgColor;
+  vec3 ground = vec3(0.0);
+
+  // horizon width: FIXED in angle space (stable under pitch)
+  float w = 0.015;              // adjust once, then forget
+  float t = smoothstep(-w, w, rd.y);
+  vec3 col = mix(ground, sky, t);
+
+  // --- apply SAME fog as scene ---
+  float distBg = bgDistance(ro, rd, /*groundY=*/0.0);
+  float fFog = fogFactorExp(distBg, uFogDensity, uFogPower);
+
+  // match scene: mix to uBkgColor
+  col = mix(col, uBkgColor, fFog);
+
+  // Per-pixel RGB grain in screen space (stable-ish, animated by frame).
+  vec3 n = filmGrainRGB(gl_FragCoord.xy, uFrame);
+  col *= 1.0 + n * uFilmGrain;
+
+  // Multiplicative vignette.
+  col *= vignette(uResolution, uVignetteIntensity, uVignetteExtend);
+  o = vec4(col, 1.0);
+}
+`;
+
+// --------------------------------------------------------------------
+
+export const aoVS = /*glsl*/`
+#version 300 es
+precision highp float;
+
+/*
+ * AO pass (per-quad, atlas space)
+ *
+ * This pass writes an occlusion "visibility" term into the AO atlas cell of each quad.
+ * We render in 2D (gl_Position from aUvOff), while ALSO computing the quad position
+ * in light clip-space (vLightClip) for a shadow-map style depth compare.
+ *
+ * Conventions:
+ * - aPos/aNor are in world space (already transformed on CPU).
+ * - uLightMVP maps world -> light clip.
+ * - aUvOff is the quad's atlas UV (already inset / in [0..1]).
+ */
+
+uniform mat4  uLightMVP;
+uniform vec3  uLightDirWS;    // hemisphere/sun direction in WORLD space (normalized or not)
+
+in vec3 aPos;
+in vec3 aNor;
+in vec2 aUvOff;
+
+out vec4 vLightClip;          // world position projected into light clip space
+out vec3 vN;                  // normalized world normal (used for facing term)
+
+const float NORMAL_OFFSET = 0.02; // small offset along tangent plane to reduce self-shadow acne
+
+void main(){
+  // Normalize inputs defensively (cheap + stable)
+  vec3 N = normalize(aNor);
+  vec3 L = normalize(uLightDirWS);
+
+  // Build a tangent direction inside the plane orthogonal to N, oriented w.r.t L.
+  // T = component of L projected onto tangent plane (but written via triple product).
+  // If L ~ parallel to N, T becomes near zero and we skip the offset.
+  vec3 T = cross(N, cross(N, L));
+  float tLen = length(T);
+  if (tLen > 1e-6) T /= tLen;
+
+  // Offset the sample point slightly to reduce depth compare self-occlusion.
+  vec4 wp = vec4(aPos + T * NORMAL_OFFSET, 1.0);
+
+  // Light-space position used in the fragment shader for depth compare.
+  vLightClip = uLightMVP * wp;
+  vN = N;
+
+  // Render the quad directly into its atlas cell (2D pass).
+  gl_Position = vec4(aUvOff * 2.0 - 1.0, 0.0, 1.0);
+}
+`;
+
+// --------------------------------------------------------------------
+
+export const aoFS = /*glsl*/`
+#version 300 es
+precision highp float;
+
+/*
+ * AO pass (fragment)
+ *
+ * We compute a per-fragment visibility term:
+ * - project current fragment into light NDC -> shadow map UV + depth
+ * - compare with depth texture uDepth
+ * - modulate by facing(N, L)
+ * - output in R, with alpha = "temporal averaging weight" used by blending
+ *
+ * Important:
+ * - uDepth stores gl_FragCoord.z from the depth pass (already in [0..1]).
+ * - This is not a full PCF shadow; it's a single tap + artistic shaping (contrast/brightness).
+ */
+
+uniform sampler2D uDepth;
+uniform vec3  uLightDirWS;
+uniform float uAOAlpha; // temporal accumulation weight
+
+in vec3 vN;
+in vec4 vLightClip;
+out vec4 o;
+
+const float BIAS = 0.002; // depth bias to fight self-shadow acne
+
+void main(){
+  // Light clip -> NDC -> shadow UV/depth
+  vec3 ndc = vLightClip.xyz / vLightClip.w;
+  vec2 suv = ndc.xy * 0.5 + 0.5;    // [-1..1] -> [0..1]
+  float d  = ndc.z  * 0.5 + 0.5;    // [-1..1] -> [0..1]
+
+  // Outside the shadow map: treat as "no contribution" (alpha 0 avoids corrupting blending)
+  if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
+    o = vec4(0.0, 0.0, 0.0, 0.0);
+    return;
+  }
+
+  // Single-tap depth compare (shadow-map style)
+  float mapD = texture(uDepth, suv).r;
+
+  // If fragment is behind stored depth, it's "occluded" => subtract contrast.
+  float shadow = (d - BIAS > mapD) ? 0.0 : 1.0;
+
+  // Facing term: only apply along the lit hemisphere
+  float facing = max(dot(vN, uLightDirWS), 0.0);
+
+  // Visibility written into R.
+  float vis = mix(0.05, facing, shadow);
+
+  // Output:
+  // - R = visibility sample
+  // - A = small constant alpha for temporal accumulation via blending
+  o = vec4(vis, 0.0, 0.0, uAOAlpha);
+}
+`;
+
+// --------------------------------------------------------------------
+
+export const depthVS = /*glsl*/`
+#version 300 es
+precision highp float;
+
+/*
+ * Depth pass (shadow map)
+ * Renders world-space geometry into light clip space.
+ */
+
+uniform mat4 uLightMVP;
+in vec3 aPos;
+
+void main(){
+  gl_Position = uLightMVP * vec4(aPos, 1.0);
+}
+`;
+
+// --------------------------------------------------------------------
+
+export const depthFS = /*glsl*/`
+#version 300 es
+precision highp float;
+
+/*
+ * Depth pass output
+ * We store post-projection depth in R (gl_FragCoord.z in [0..1]).
+ * This is later sampled by the AO pass for a depth compare.
+ */
+
+out vec4 o;
+
+void main(){
+  o = vec4(gl_FragCoord.z, 0.0, 0.0, 1.0);
+}
+`;
+//# sourceURL=__/shaders.js
+</script>
+
+
+<!-- Clear-text shader texts (GLSL/WGSL) -->
+
+
+<!-- Assets payload (optional) -->
+<script id="__bundle_assets" type="application/json">
+{
+    "embedAssets":  false,
+    "assets":  {
+
+               }
+}
+</script>
+
+<!-- Bundle manifest -->
+<script id="__bundle_manifest" type="application/json">
+{
+    "version":  "0.2",
+    "entry":  "__/index.js",
+    "tool":  "PSbuild",
+    "modules":  [
+                    {
+                        "specifier":  "__/index.js",
+                        "relPath":  "index.js",
+                        "size":  962,
+                        "hash":  "25e2705c4d1dfe2d907b212730ffe1692bf09a2de306a761fd4989dea67fc5bd"
+                    },
+                    {
+                        "specifier":  "__/geo/containedCullBoxes.js",
+                        "relPath":  "geo/containedCullBoxes.js",
+                        "size":  10424,
+                        "hash":  "a14ce1ebb86b64570ccef11ef26e304e5034a64a8300d7793b386d8e686b634b"
+                    },
+                    {
+                        "specifier":  "__/geo/cullCoplanarFaces.js",
+                        "relPath":  "geo/cullCoplanarFaces.js",
+                        "size":  17195,
+                        "hash":  "ffa99a123b2d9299a00cf0dd792c689e42d92deae83ad4eb0e22c0c4d4b8da20"
+                    },
+                    {
+                        "specifier":  "__/geo/cullInsideFaces.js",
+                        "relPath":  "geo/cullInsideFaces.js",
+                        "size":  9211,
+                        "hash":  "41fcfa5c193cfa226295e5d48b32fa01c33635daa7f8f9f87b68dfceb6b44a7b"
+                    },
+                    {
+                        "specifier":  "__/geo/geometry.js",
+                        "relPath":  "geo/geometry.js",
+                        "size":  13280,
+                        "hash":  "d94e90015eaa0a1fc79902ce847a3f409760b2b72a412528df02b837f7bcfae7"
+                    },
+                    {
+                        "specifier":  "__/lib/camera.js",
+                        "relPath":  "lib/camera.js",
+                        "size":  13242,
+                        "hash":  "9f9509ed3f4c7ff854614874e9240524ea02f0fe13fbe5525ac6c176e859375a"
+                    },
+                    {
+                        "specifier":  "__/lib/canvas.js",
+                        "relPath":  "lib/canvas.js",
+                        "size":  2362,
+                        "hash":  "0ce79132593391c7a69e6ab212eda347d2fca1122453fff2598a46a87b40f173"
+                    },
+                    {
+                        "specifier":  "__/lib/CFDG.js",
+                        "relPath":  "lib/CFDG.js",
+                        "size":  16419,
+                        "hash":  "c820b027e8e2f4e0fcf2d28933108bf497eb8b37da565ca70644df1c427885b6"
+                    },
+                    {
+                        "specifier":  "__/lib/chrono.js",
+                        "relPath":  "lib/chrono.js",
+                        "size":  1269,
+                        "hash":  "3cdbb21996e5262c66247af460f2d407795765b56e4954366684408206104d6f"
+                    },
+                    {
+                        "specifier":  "__/lib/controls.js",
+                        "relPath":  "lib/controls.js",
+                        "size":  6998,
+                        "hash":  "8da1121d4a493d84b52b64dfeec3c38efa85829c783a275f48c55605aab84faa"
+                    },
+                    {
+                        "specifier":  "__/lib/GL2Lib.js",
+                        "relPath":  "lib/GL2Lib.js",
+                        "size":  43488,
+                        "hash":  "7eaea75d3f04abf37f8527bb8393be4fbf4536854f79c7386c5fa527da60d2f8"
+                    },
+                    {
+                        "specifier":  "__/lib/math.js",
+                        "relPath":  "lib/math.js",
+                        "size":  12351,
+                        "hash":  "8e6f221d61b6603e715ec10e3725105e75d6a71cc0c808c4e46d88d4ea96d2dd"
+                    },
+                    {
+                        "specifier":  "__/lib/pointer.js",
+                        "relPath":  "lib/pointer.js",
+                        "size":  8930,
+                        "hash":  "b4129b8b8ead3be4dbab3dab836c897588ac6b4454591ee3670ba59c10851d7e"
+                    },
+                    {
+                        "specifier":  "__/lib/struct.js",
+                        "relPath":  "lib/struct.js",
+                        "size":  650,
+                        "hash":  "dff3847c1eed14e49de28c7e7b54186e41abcb15419f60a1b696384a123eca2f"
+                    },
+                    {
+                        "specifier":  "__/render.js",
+                        "relPath":  "render.js",
+                        "size":  11470,
+                        "hash":  "7c339bbbd60324aa01f766f83c10e12d44a6e49bd7518337cbda79c3f80f026d"
+                    },
+                    {
+                        "specifier":  "__/rules.js",
+                        "relPath":  "rules.js",
+                        "size":  3733,
+                        "hash":  "c7dac7e85a8878d6af875b931cee7a8aece7e2a2b105afec4526887c1520e6b7"
+                    },
+                    {
+                        "specifier":  "__/setup.js",
+                        "relPath":  "setup.js",
+                        "size":  2578,
+                        "hash":  "d67c187292fbad611f4f23476fb97fc2bb7c4e21ba6c13cf4dd49348138de9fe"
+                    },
+                    {
+                        "specifier":  "__/shaders.js",
+                        "relPath":  "shaders.js",
+                        "size":  12575,
+                        "hash":  "d0b4db50c77c0cd679284cbdd42787ada4793bda8f1ad0f739322181edb0ccdf"
+                    }
+                ],
+    "totalSize":  187137,
+    "bundleHash":  "be3dcf67e15b68bc8d979cf249113bb58a1f3fdbb06d4116546a18b1b26cfed1",
+    "moduleCount":  18,
+    "generatedAt":  "2026-01-26T22:02:01.1470075+01:00"
+}
+</script>
+
+<script>
+(() => {
+  // --- Embedded text registry (GLSL/WGSL) ---
+  window.__TEXT = (() => {
+    const map = Object.create(null);
+    const blocks = Array.from(document.querySelectorAll("script[data-text]"));
+    for (const s of blocks) {
+      let t = (s.textContent || "");
+      if (t.length && t[0] === "\n") t = t.slice(1);
+      map[s.dataset.text] = t;
+    }
+    return {
+      get: (k) => {
+        const v = map[k];
+        if (v == null) throw new Error("Missing embedded text: " + k);
+        return v;
+      }
+    };
+  })();
+  const imports = Object.create(null);
+  const blocks = Array.from(document.querySelectorAll("script[data-module]"));
+  for (const s of blocks) {
+    const spec = s.dataset.module;
+    const code = (s.textContent || "");
+    const blob = new Blob([code], { type: "text/javascript" });
+    imports[spec] = URL.createObjectURL(blob);
+  }
+
+  const im = document.createElement("script");
+  im.type = "importmap";
+  im.textContent = JSON.stringify({ imports }, null, 2);
+  document.currentScript.after(im);
+
+  const entry = document.createElement("script");
+  entry.type = "module";
+  entry.textContent = 'import "__/index.js";';
+  im.after(entry);
+
+  try {
+    const manifestEl = document.getElementById("__bundle_manifest");
+    if (manifestEl) {
+      const manifest = JSON.parse(manifestEl.textContent);
+      console.groupCollapsed("PSbuild - bundle manifest");
+      console.table(manifest.modules);
+      console.log("Entry:", manifest.entry);
+      console.log("Total size:", manifest.totalSize, "bytes");
+      console.log("Bundle hash:", manifest.bundleHash);
+      console.log("Generated at:", manifest.generatedAt);
+      console.info("generated by PSbuild - a bundler for people who stopped trusting bundlers");
+      console.groupEnd();
+    }
+  } catch (e) {
+    console.warn("Manifest parse failed:", e);
+  }
+})();
+</script>
+
+</body>
+</html>
